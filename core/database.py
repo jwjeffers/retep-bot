@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import aiosqlite
 import logging
+import re
 from datetime import datetime
 from typing import Optional
 
@@ -12,6 +13,23 @@ DB_PATH = "retep.db"
 
 # Punctuation that counts as a valid sentence ending
 _END_PUNCTUATION = frozenset(".!?")
+
+# Daily Krillion puzzle share messages, e.g.:
+#   Krillion #159 🦐
+#   445
+#
+#   🏮🦑🦑🦑🦑🦑🦑
+_KRILLION_HEADER_RE = re.compile(r"^\s*krillion\s*#\d+\b", re.IGNORECASE | re.MULTILINE)
+_KRILLION_BODY_RE = re.compile(r"[🦐🦑🏮]|^\s*\d+\s*$", re.MULTILINE)
+
+
+def is_krillion_message(content: str) -> bool:
+    """Return True if content looks like a daily Krillion puzzle score share."""
+    if not content:
+        return False
+    return bool(
+        _KRILLION_HEADER_RE.search(content) and _KRILLION_BODY_RE.search(content)
+    )
 
 
 def _ends_with_emoji(text: str) -> bool:
@@ -320,6 +338,75 @@ async def get_random_sample(
             )
         rows = await cursor.fetchall()
     return [dict(r) for r in rows]
+
+
+async def purge_krillion_messages(guild_id: int | None = None) -> dict[str, int]:
+    """
+    Delete Krillion puzzle share messages from messages, boosted_messages,
+    and associated emoji_reactions. Returns counts of deleted rows.
+    """
+    deleted_messages = 0
+    deleted_boosted = 0
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        if guild_id is not None:
+            cursor = await db.execute(
+                "SELECT id, content FROM messages WHERE guild_id = ? AND LOWER(content) LIKE '%krillion%'",
+                (guild_id,),
+            )
+        else:
+            cursor = await db.execute(
+                "SELECT id, content FROM messages WHERE LOWER(content) LIKE '%krillion%'"
+            )
+        msg_rows = await cursor.fetchall()
+        msg_ids = [row[0] for row in msg_rows if is_krillion_message(row[1])]
+
+        if msg_ids:
+            # Batch deletes to stay well below SQLite's variable limit
+            for i in range(0, len(msg_ids), 500):
+                batch = msg_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in batch)
+                await db.execute(
+                    f"DELETE FROM emoji_reactions WHERE message_id IN ({placeholders})",
+                    batch,
+                )
+                await db.execute(
+                    f"DELETE FROM messages WHERE id IN ({placeholders})",
+                    batch,
+                )
+            deleted_messages = len(msg_ids)
+
+        if guild_id is not None:
+            cursor = await db.execute(
+                "SELECT id, content FROM boosted_messages WHERE guild_id = ? AND LOWER(content) LIKE '%krillion%'",
+                (guild_id,),
+            )
+        else:
+            cursor = await db.execute(
+                "SELECT id, content FROM boosted_messages WHERE LOWER(content) LIKE '%krillion%'"
+            )
+        boost_rows = await cursor.fetchall()
+        boost_ids = [row[0] for row in boost_rows if is_krillion_message(row[1])]
+
+        if boost_ids:
+            for i in range(0, len(boost_ids), 500):
+                batch = boost_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in batch)
+                await db.execute(
+                    f"DELETE FROM boosted_messages WHERE id IN ({placeholders})",
+                    batch,
+                )
+            deleted_boosted = len(boost_ids)
+
+        await db.commit()
+
+    if deleted_messages or deleted_boosted:
+        logger.info(
+            "Purged Krillion messages: %d message(s), %d boosted message(s)",
+            deleted_messages,
+            deleted_boosted,
+        )
+    return {"messages": deleted_messages, "boosted": deleted_boosted}
 
 
 async def get_message_count(guild_id: int) -> int:

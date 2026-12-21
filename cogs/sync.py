@@ -38,6 +38,9 @@ class SyncCog(commands.Cog):
             for role in message.author.roles:
                 if role.name in IGNORED_ROLES:
                     return True
+        # Skip daily Krillion puzzle score shares
+        if database.is_krillion_message(message.content):
+            return True
         return False
 
     async def cog_load(self):

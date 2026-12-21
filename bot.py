@@ -80,8 +80,9 @@ async def main():
         logger.error("Fix the above errors in your .env file and try again.")
         sys.exit(1)
 
-    # Initialize database
+    # Initialize database and purge any previously ingested Krillion shares
     await database.init_db(Config.DB_PATH)
+    await database.purge_krillion_messages()
 
     # Load cogs
     async with bot:

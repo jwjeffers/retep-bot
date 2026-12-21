@@ -140,8 +140,10 @@ class MarkovChain:
             if not content:
                 continue
 
-            # Skip URLs-only messages, bot commands
+            # Skip URLs-only messages, bot commands, and Krillion puzzle shares
             if content.startswith(("http://", "https://", "!", "/")):
+                continue
+            if database.is_krillion_message(content):
                 continue
 
             self._message_count += 1
