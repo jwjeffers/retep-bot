@@ -154,6 +154,18 @@ class RetepControlApp:
         if auto_start:
             self.root.after(400, self.start_retep)
 
+    def bring_to_front(self) -> None:
+        """Restore and raise the window if minimized or behind other apps."""
+        try:
+            self.root.state("normal")
+            self.root.deiconify()
+            self.root.attributes("-topmost", True)
+            self.root.lift()
+            self.root.focus_force()
+            self.root.after(500, lambda: self.root.attributes("-topmost", False))
+        except Exception:
+            pass
+
     def _build_ui(self) -> None:
         # Header
         header = tk.Frame(self.root, bg=BG_MAIN, padx=18, pady=14)
@@ -442,15 +454,38 @@ class RetepControlApp:
 
 
 def _acquire_single_instance_lock() -> socket.socket | None:
-    """Prevent opening two duplicate Retep control panels at the same time."""
+    """Bind a local port to enforce one Control Panel; if already running, wake it up."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.bind(("127.0.0.1", 49173))
-        sock.listen(1)
+        sock.listen(5)
         return sock
     except OSError:
         sock.close()
+        # Tell the existing Retep Control Panel to pop back to the foreground
+        try:
+            with socket.create_connection(("127.0.0.1", 49173), timeout=1.0) as client:
+                client.sendall(b"SHOW")
+        except OSError:
+            pass
         return None
+
+
+def _start_wakeup_listener(lock_sock: socket.socket, app: RetepControlApp) -> None:
+    """Listen for SHOW signals from duplicate launches and restore the window."""
+    def _serve() -> None:
+        lock_sock.settimeout(1.0)
+        while not app._closing:
+            try:
+                conn, _ = lock_sock.accept()
+                with conn:
+                    conn.recv(16)
+                app.root.after(0, app.bring_to_front)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+    threading.Thread(target=_serve, daemon=True).start()
 
 
 def main() -> None:
@@ -464,10 +499,11 @@ def main() -> None:
 
     lock_sock = _acquire_single_instance_lock()
     if lock_sock is None:
-        return  # Another Retep Control Panel is already open
+        return  # Existing Retep Control Panel was just brought to the front
     try:
         root = tk.Tk()
-        RetepControlApp(root, auto_start=True)
+        app = RetepControlApp(root, auto_start=True)
+        _start_wakeup_listener(lock_sock, app)
         root.mainloop()
     except Exception:
         import traceback
