@@ -145,22 +145,36 @@ async def generate_reply(
     if not context_text or not context_text.strip():
         return None
 
-    url = f"{Config.OLLAMA_URL}/api/chat"
-    payload = {
-        "model": Config.OLLAMA_MODEL,
-        "stream": False,
-        "keep_alive": "30m",
-        "messages": [
-            {"role": "system", "content": build_system_prompt(lore_snippets)},
-            {"role": "user", "content": context_text},
-        ],
-        "options": {
+    if Config.LLM_API_STYLE == "openai":
+        url = f"{Config.OLLAMA_URL}/v1/chat/completions"
+        payload = {
+            "model": Config.OLLAMA_MODEL,
+            "messages": [
+                {"role": "system", "content": build_system_prompt(lore_snippets)},
+                {"role": "user", "content": context_text},
+            ],
             "temperature": temperature,
             "top_p": 0.9,
             "repeat_penalty": 1.15,
-            "num_predict": max_tokens,
-        },
-    }
+            "max_tokens": max_tokens,
+        }
+    else:
+        url = f"{Config.OLLAMA_URL}/api/chat"
+        payload = {
+            "model": Config.OLLAMA_MODEL,
+            "stream": False,
+            "keep_alive": "30m",
+            "messages": [
+                {"role": "system", "content": build_system_prompt(lore_snippets)},
+                {"role": "user", "content": context_text},
+            ],
+            "options": {
+                "temperature": temperature,
+                "top_p": 0.9,
+                "repeat_penalty": 1.15,
+                "num_predict": max_tokens,
+            },
+        }
 
     timeout = aiohttp.ClientTimeout(total=Config.LLM_TIMEOUT)
     try:
@@ -168,14 +182,18 @@ async def generate_reply(
             async with session.post(url, json=payload) as resp:
                 if resp.status != 200:
                     body = await resp.text()
-                    logger.warning("Ollama returned HTTP %d: %s", resp.status, body[:200])
+                    logger.warning("LLM backend returned HTTP %d: %s", resp.status, body[:200])
                     return None
                 data = await resp.json()
     except Exception as e:
-        logger.warning("Ollama request failed (%s) — falling back to Markov", e)
+        logger.warning("LLM request failed (%s) — falling back to Markov", e)
         return None
 
-    raw_reply = (data.get("message") or {}).get("content", "")
+    if Config.LLM_API_STYLE == "openai":
+        choices = data.get("choices") or []
+        raw_reply = ((choices[0].get("message") or {}).get("content", "")) if choices else ""
+    else:
+        raw_reply = (data.get("message") or {}).get("content", "")
     cleaned = _clean_generated_reply(raw_reply)
     if not cleaned:
         logger.warning("Ollama returned empty reply — falling back to Markov")
@@ -184,14 +202,16 @@ async def generate_reply(
 
 
 async def check_health() -> bool:
-    """Return True if Ollama is reachable and has the configured model loaded/available."""
+    """Return True if the configured LLM backend (Ollama or llama-server) is reachable."""
     if not Config.LLM_ENABLED:
         return False
-    url = f"{Config.OLLAMA_URL}/api/tags"
     timeout = aiohttp.ClientTimeout(total=3.0)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url) as resp:
+            if Config.LLM_API_STYLE == "openai":
+                async with session.get(f"{Config.OLLAMA_URL}/health") as resp:
+                    return resp.status == 200
+            async with session.get(f"{Config.OLLAMA_URL}/api/tags") as resp:
                 if resp.status != 200:
                     return False
                 data = await resp.json()

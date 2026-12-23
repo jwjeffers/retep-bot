@@ -32,8 +32,9 @@ class Config:
     # Database
     DB_PATH: str = os.getenv("DB_PATH", "retep.db")
 
-    # Local LLM (Ollama + QLoRA fine-tuned model)
+    # Local LLM (Ollama or llama-server with QLoRA fine-tuned GGUF)
     LLM_ENABLED: bool = _env_bool("LLM_ENABLED", False)
+    LLM_API_STYLE: str = os.getenv("LLM_API_STYLE", "ollama").strip().lower()  # "ollama" or "openai" (llama-server)
     OLLAMA_URL: str = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
     OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "retep")
     LLM_TIMEOUT: float = float(os.getenv("LLM_TIMEOUT", "30.0"))
