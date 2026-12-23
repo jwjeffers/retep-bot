@@ -1,6 +1,15 @@
 # Sensitive files
 .env
 retep.db
+*.db
+
+# Training artifacts, datasets, and model weights (large / private)
+training/data/
+training/outputs/
+training/redacted_terms.txt
+*.gguf
+*.safetensors
+rag_index/
 
 # Python
 __pycache__/

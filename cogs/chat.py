@@ -7,7 +7,8 @@ import random
 import discord
 from discord.ext import commands
 from discord import app_commands
-from core import database
+from core import database, llm, rag
+from core.config import Config
 from core.markov import get_chain
 from core.score import score
 
@@ -63,18 +64,31 @@ class ChatCog(commands.Cog):
             .strip()
         )
 
-        # Generate response using Markov chain
-        chain = await get_chain(message.guild.id)
-        if chain.is_built:
-            response = chain.generate_multi_sentence(
-                max_sentences=3,
-                seed_text=clean_content if clean_content else None,
-            )
-            response = strip_trailing_period(response)  # #2
-        else:
-            response = ""
+        # Try QLoRA LLM via Ollama first (with typing indicator); fall back to Markov if disabled/offline
+        response = ""
+        if Config.LLM_ENABLED:
+            async with message.channel.typing():
+                llm_reply = await self._generate_llm_reply(
+                    channel=message.channel,
+                    guild_id=message.guild.id,
+                    prompt_query=clean_content,
+                )
+                if llm_reply:
+                    response = llm_reply
+
         if not response:
-            logger.warning("Empty Markov response for mention in #%s", message.channel.name)
+            # Generate response using Markov chain fallback
+            chain = await get_chain(message.guild.id)
+            if chain.is_built:
+                response = chain.generate_multi_sentence(
+                    max_sentences=3,
+                    seed_text=clean_content if clean_content else None,
+                )
+                response = strip_trailing_period(response)  # #2
+            else:
+                response = ""
+        if not response:
+            logger.warning("Empty response for mention in #%s", message.channel.name)
             return
 
         # A bare @mention asks nothing, so there's no question to score
@@ -107,14 +121,28 @@ class ChatCog(commands.Cog):
         # Defer right away to avoid the 3-second interaction timeout
         await interaction.response.defer()
 
-        # Generate response using Markov chain
-        chain = await get_chain(interaction.guild_id)
+        # Try QLoRA LLM via Ollama first; fall back to Markov chain if disabled/offline
         messageScore = None
-        if chain.is_built:
-            raw_response = strip_trailing_period(chain.generate_multi_sentence(
-                max_sentences=3,
-                seed_text=question,
-            ))  # #2
+        raw_response = ""
+        if Config.LLM_ENABLED:
+            llm_reply = await self._generate_llm_reply(
+                channel=interaction.channel,
+                guild_id=interaction.guild_id,
+                prompt_query=question,
+                extra_user_line=f"{interaction.user.display_name}: {question}",
+            )
+            if llm_reply:
+                raw_response = llm_reply
+
+        if not raw_response:
+            chain = await get_chain(interaction.guild_id)
+            if chain.is_built:
+                raw_response = strip_trailing_period(chain.generate_multi_sentence(
+                    max_sentences=3,
+                    seed_text=question,
+                ))  # #2
+
+        if raw_response:
             messageScore = await self._safe_score(question, raw_response)
             response = raw_response
             if messageScore is not None:
@@ -132,6 +160,40 @@ class ChatCog(commands.Cog):
                 interaction.guild_id, interaction.channel_id, interaction.user,
                 question, raw_response, messageScore,
             )
+
+    async def _generate_llm_reply(
+        self,
+        channel: discord.abc.Messageable | None,
+        guild_id: int,
+        prompt_query: str,
+        extra_user_line: str | None = None,
+    ) -> str | None:
+        """Build recent channel context + optional lore RAG and query Ollama."""
+        recent_messages = []
+        if channel is not None and hasattr(channel, "history"):
+            try:
+                limit = max(1, Config.LLM_CONTEXT_MESSAGES)
+                if extra_user_line:
+                    limit = max(1, limit - 2)
+                recent_messages = [m async for m in channel.history(limit=limit)]
+                recent_messages.reverse()
+            except Exception as e:
+                logger.warning("Could not fetch channel history for LLM context: %s", e)
+
+        context_text = llm.format_discord_history(
+            recent_messages,
+            bot_user_id=self.bot.user.id if self.bot.user else None,
+        )
+        if extra_user_line:
+            context_text = f"{context_text}\n{extra_user_line}".strip()
+        if not context_text:
+            return None
+
+        lore_snippets = []
+        if Config.RAG_ENABLED and prompt_query:
+            lore_snippets = await rag.retrieve_lore(guild_id, prompt_query)
+
+        return await llm.generate_reply(context_text, lore_snippets=lore_snippets)
 
     async def _safe_score(self, question: str, response: str) -> float | None:
         """Score in a worker thread so the models don't block the event loop.

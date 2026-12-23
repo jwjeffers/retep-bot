@@ -5,7 +5,8 @@ import logging
 import discord
 from discord.ext import commands
 from discord import app_commands
-from core import database
+from core import database, llm
+from core.config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -166,10 +167,22 @@ class AdminCog(commands.Cog):
             for c in chat_channels
         ) or "None"
 
+        if Config.LLM_ENABLED:
+            ollama_ok = await llm.check_health()
+            llm_status = (
+                f"Ollama `{Config.OLLAMA_MODEL}` (🟢 online)"
+                if ollama_ok
+                else f"Ollama `{Config.OLLAMA_MODEL}` (🔴 offline — Markov fallback)"
+            )
+        else:
+            llm_status = "Markov Chain (LLM disabled)"
+        rag_status = "Enabled" if Config.RAG_ENABLED else "Disabled"
+
         embed = discord.Embed(
             title="🤖 Retep Status",
             color=discord.Color.blurple(),
         )
+        embed.add_field(name="🧠 Brain", value=f"{llm_status}\nRAG Lore: {rag_status}", inline=False)
         embed.add_field(name="📖 Read Channels", value=read_list, inline=False)
         embed.add_field(name="💬 Chat Channels", value=chat_list, inline=False)
         embed.add_field(name="📊 Messages Stored", value=f"{msg_count:,}", inline=True)

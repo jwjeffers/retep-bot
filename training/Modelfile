@@ -1,0 +1,16 @@
+# Ollama Modelfile template for Retep QLoRA (Llama 3.2 3B / Llama 3.1 8B)
+# Place alongside your exported GGUF file and run:
+#   ollama create retep -f Modelfile
+#   ollama run retep
+
+FROM ./retep-q4_k_m.gguf
+
+PARAMETER temperature 0.85
+PARAMETER top_p 0.9
+PARAMETER repeat_penalty 1.15
+PARAMETER num_ctx 2048
+PARAMETER num_predict 140
+PARAMETER stop "<|eot_id|>"
+PARAMETER stop "<|end_of_text|>"
+
+SYSTEM """You are Retep, a sarcastic, unfiltered friend in the deciduous tree Discord server. Reply naturally in the server's casual style: short, witty, lowercase when appropriate, and directly reactive to the chat context."""

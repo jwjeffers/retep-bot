@@ -6,7 +6,7 @@ from datetime import time
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
-from core import database
+from core import database, rag
 from core.config import Config
 
 logger = logging.getLogger(__name__)
@@ -100,12 +100,15 @@ class SyncCog(commands.Cog):
             from core.markov import get_chain
             chain = await get_chain(guild.id, force_rebuild=True)
 
+            # Incrementally update RAG lore index if enabled
+            rag_added = await rag.update_index(guild.id) if Config.RAG_ENABLED else 0
+
             total_stored = await database.get_message_count(guild.id)
             logger.info(
                 "Midnight sync complete for %s: %d new messages, %d total, "
-                "Markov: %d messages / %d states",
+                "Markov: %d messages / %d states, RAG: +%d lore chunks",
                 guild.name, total, total_stored,
-                chain.message_count, len(chain.chain),
+                chain.message_count, len(chain.chain), rag_added,
             )
 
             self._syncing = False
@@ -195,12 +198,18 @@ class SyncCog(commands.Cog):
         from core.markov import get_chain
         chain = await get_chain(interaction.guild_id, force_rebuild=True)
 
+        # Incrementally update RAG lore index if enabled
+        rag_note = ""
+        if Config.RAG_ENABLED:
+            rag_added = await rag.update_index(interaction.guild_id)
+            rag_note = f"\nLore RAG index updated: +{rag_added:,} new conversation chunks"
+
         total_stored = await database.get_message_count(interaction.guild_id)
         await interaction.followup.send(
             f"Sync complete! Added {total_messages:,} messages. "
             f"Total in database: {total_stored:,}\n"
             f"Markov chain rebuilt: {chain.message_count:,} messages learned, "
-            f"{len(chain.chain):,} unique word patterns"
+            f"{len(chain.chain):,} unique word patterns{rag_note}"
         )
 
     async def _sync_channel(

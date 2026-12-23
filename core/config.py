@@ -7,6 +7,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
 class Config:
     """Centralized configuration from environment variables."""
 
@@ -24,6 +31,19 @@ class Config:
 
     # Database
     DB_PATH: str = os.getenv("DB_PATH", "retep.db")
+
+    # Local LLM (Ollama + QLoRA fine-tuned model)
+    LLM_ENABLED: bool = _env_bool("LLM_ENABLED", False)
+    OLLAMA_URL: str = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+    OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "retep")
+    LLM_TIMEOUT: float = float(os.getenv("LLM_TIMEOUT", "30.0"))
+    LLM_CONTEXT_MESSAGES: int = int(os.getenv("LLM_CONTEXT_MESSAGES", "10"))
+
+    # Optional Lore RAG (midnight-synced vector memory over chat history)
+    RAG_ENABLED: bool = _env_bool("RAG_ENABLED", False)
+    RAG_INDEX_DIR: str = os.getenv("RAG_INDEX_DIR", "rag_index")
+    RAG_TOP_K: int = int(os.getenv("RAG_TOP_K", "3"))
+    RAG_MIN_SCORE: float = float(os.getenv("RAG_MIN_SCORE", "0.42"))
 
     @classmethod
     def validate(cls) -> list[str]:
