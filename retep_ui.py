@@ -207,8 +207,8 @@ class RetepControlApp:
         self.clear_btn.pack(side="right")
 
         # Live log viewer
-        log_frame = tk.Frame(self.root, bg=BG_MAIN, padx=18, pady=(0, 14))
-        log_frame.pack(fill="both", expand=True)
+        log_frame = tk.Frame(self.root, bg=BG_MAIN, padx=18)
+        log_frame.pack(fill="both", expand=True, pady=(0, 14))
 
         tk.Label(
             log_frame, text="LIVE ACTIVITY LOG",
