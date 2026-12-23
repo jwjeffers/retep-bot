@@ -122,11 +122,17 @@ class RetepControlApp:
         self.llm_proc: subprocess.Popen | None = None
         self.bot_proc: subprocess.Popen | None = None
         self._busy = False
+        self._llm_healthy = False
+        self._closing = False
         self._log_queue: queue.Queue[str] = queue.Queue()
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.deiconify()
+        self.root.lift()
+        self.root.update()
 
+        threading.Thread(target=self._health_worker, daemon=True).start()
         self._poll_logs()
         self._poll_status()
 
@@ -283,12 +289,20 @@ class RetepControlApp:
         except Exception:
             pass
 
+    def _health_worker(self) -> None:
+        """Poll llama-server health off the UI thread so Tkinter never freezes."""
+        while not self._closing:
+            self._llm_healthy = _is_llm_healthy()
+            time.sleep(1.5)
+
     def _poll_status(self) -> None:
-        llm_alive = (self.llm_proc is not None and self.llm_proc.poll() is None) or _is_llm_healthy()
+        llm_proc_alive = self.llm_proc is not None and self.llm_proc.poll() is None
+        llm_healthy = self._llm_healthy
+        llm_alive = llm_proc_alive or llm_healthy
         bot_alive = self.bot_proc is not None and self.bot_proc.poll() is None
 
         if llm_alive:
-            if _is_llm_healthy():
+            if llm_healthy:
                 self.llm_status_lbl.configure(text="● Online (1.88 GB QLoRA)", fg=ACCENT_GREEN)
             else:
                 self.llm_status_lbl.configure(text="● Loading model...", fg=ACCENT_YELLOW)
@@ -304,7 +318,7 @@ class RetepControlApp:
         self.stop_btn.configure(state="normal" if (llm_alive or bot_alive) and not self._busy else "disabled")
         self.restart_btn.configure(state="disabled" if self._busy else "normal")
 
-        self.root.after(1500, self._poll_status)
+        self.root.after(500, self._poll_status)
 
     def start_retep(self) -> None:
         if self._busy:
@@ -405,6 +419,7 @@ class RetepControlApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def on_close(self) -> None:
+        self._closing = True
         self._append_log("[UI] Shutting down...")
         _kill_process_tree(self.bot_proc)
         _kill_process_tree(self.llm_proc)
