@@ -295,7 +295,9 @@ class RetepControlApp:
         if flushed:
             self.log_box.configure(state="normal")
             for line in flushed:
-                self.log_box.insert("end", line + "\n")
+                # Tcl/Tk 8.6 on Windows raises TclError on non-BMP emojis (> U+FFFF)
+                safe_line = "".join(ch if ord(ch) <= 0xFFFF else "" for ch in line)
+                self.log_box.insert("end", safe_line + "\n")
             # Keep last ~800 lines so RAM stays tiny
             if int(self.log_box.index("end-1c").split(".")[0]) > 800:
                 self.log_box.delete("1.0", "200.0")

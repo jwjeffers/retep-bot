@@ -91,16 +91,19 @@ class ChatCog(commands.Cog):
             logger.warning("Empty response for mention in #%s", message.channel.name)
             return
 
-        # A bare @mention asks nothing, so there's no question to score
-        messageScore = await self._safe_score(clean_content, response) if clean_content else None
-        # Just reply directly — the original message is already visible
-        if messageScore is None:
-            await message.reply(response, mention_author=False)
-        else:
-            await message.reply(response + f"\n\nmessage score: {messageScore}", mention_author=False)
-            await self._record_score(
-                message.guild.id, message.channel.id, message.author,
-                clean_content, response, messageScore,
+        # Send reply IMMEDIATELY so Discord feels instant, then score & edit in the background
+        sent_msg = await message.reply(response, mention_author=False)
+        if clean_content:
+            asyncio.create_task(
+                self._score_and_append(
+                    sent_msg=sent_msg,
+                    base_text=response,
+                    guild_id=message.guild.id,
+                    channel_id=message.channel.id,
+                    user=message.author,
+                    question=clean_content,
+                    raw_response=response,
+                )
             )
 
     @app_commands.command(name="ask", description="Ask Retep a question")
@@ -142,23 +145,24 @@ class ChatCog(commands.Cog):
                     seed_text=question,
                 ))  # #2
 
-        if raw_response:
-            messageScore = await self._safe_score(question, raw_response)
-            response = raw_response
-            if messageScore is not None:
-                response += f"\n\nmessage score: {messageScore}"
-        else:
-            response = "need to /sync first so i have something to work with"
-        # Show the question and response together, shortening long questions
-        # so the message stays under Discord's 2000 character limit
         shown_question = question if len(question) <= 500 else question[:500] + "…"
-        await interaction.followup.send(
-            f"**{interaction.user.display_name} asked:** {shown_question}\n\n{response}"[:2000]
-        )
-        if messageScore is not None:
-            await self._record_score(
-                interaction.guild_id, interaction.channel_id, interaction.user,
-                question, raw_response, messageScore,
+        if raw_response:
+            base_msg = f"**{interaction.user.display_name} asked:** {shown_question}\n\n{raw_response}"[:1950]
+            sent_msg = await interaction.followup.send(base_msg, wait=True)
+            asyncio.create_task(
+                self._score_and_append(
+                    sent_msg=sent_msg,
+                    base_text=base_msg,
+                    guild_id=interaction.guild_id,
+                    channel_id=interaction.channel_id,
+                    user=interaction.user,
+                    question=question,
+                    raw_response=raw_response,
+                )
+            )
+        else:
+            await interaction.followup.send(
+                f"**{interaction.user.display_name} asked:** {shown_question}\n\nneed to /sync first so i have something to work with"[:2000]
             )
 
     async def _generate_llm_reply(
@@ -194,6 +198,29 @@ class ChatCog(commands.Cog):
             lore_snippets = await rag.retrieve_lore(guild_id, prompt_query)
 
         return await llm.generate_reply(context_text, lore_snippets=lore_snippets)
+
+    async def _score_and_append(
+        self,
+        sent_msg: discord.Message,
+        base_text: str,
+        guild_id: int,
+        channel_id: int,
+        user: discord.abc.User,
+        question: str,
+        raw_response: str,
+    ) -> None:
+        """Compute relevance score in the background, edit it onto the reply, and update leaderboard."""
+        message_score = await self._safe_score(question, raw_response)
+        if message_score is None:
+            return
+        try:
+            updated = f"{base_text}\n\nmessage score: {message_score}"[:2000]
+            await sent_msg.edit(content=updated)
+        except Exception:
+            logger.exception("Failed to edit message with score")
+        await self._record_score(
+            guild_id, channel_id, user, question, raw_response, message_score,
+        )
 
     async def _safe_score(self, question: str, response: str) -> float | None:
         """Score in a worker thread so the models don't block the event loop.

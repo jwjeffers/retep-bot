@@ -105,8 +105,24 @@ def format_discord_history(
     return "\n".join(lines)
 
 
+def build_user_prompt(context_text: str, lore_snippets: Sequence[str] | None = None) -> str:
+    """
+    Build the user turn content. Placing retrieved RAG lore here (instead of mutating
+    the system prompt) keeps the system prompt 100% static so llama-server / Ollama
+    reuses its KV prefix cache in ~0 ms on every message.
+    """
+    if not lore_snippets:
+        return context_text
+    lore_block = "\n".join(f"- {snippet}" for snippet in lore_snippets)
+    return (
+        f"[Past server moments you recall (use only if naturally relevant):]\n"
+        f"{lore_block}\n\n"
+        f"{context_text}"
+    )
+
+
 def build_system_prompt(lore_snippets: Sequence[str] | None = None) -> str:
-    """Build the system prompt, optionally appending retrieved server lore."""
+    """Keep system prompt static when called without lore; supports legacy callers."""
     if not lore_snippets:
         return SYSTEM_PROMPT
     lore_block = "\n".join(f"- {snippet}" for snippet in lore_snippets)
@@ -117,27 +133,35 @@ def build_system_prompt(lore_snippets: Sequence[str] | None = None) -> str:
     )
 
 
-def _clean_generated_reply(reply: str) -> str:
-    """Sanitize raw LLM output for Discord."""
+def _clean_generated_reply(reply: str, hit_token_limit: bool = False) -> str:
+    """Sanitize raw LLM output for Discord and trim incomplete trailing cutoffs."""
     text = reply.strip()
     # Strip accidental quotes wrapping the entire message
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
         text = text[1:-1].strip()
     # Strip accidental speaker prefix ("Retep: ...")
     text = _RE_SPEAKER_PREFIX.sub("", text).strip()
-    # Keep replies punchy and under Discord's 2000-char limit
+
+    # If generation hit max_tokens mid-thought, trim back to the last clean line/sentence
+    if hit_token_limit and text and text[-1] not in ".!?\"')":
+        last_nl = text.rfind("\n")
+        last_end = max(text.rfind(". "), text.rfind("! "), text.rfind("? "))
+        cut = max(last_nl, last_end + 1 if last_end != -1 else -1)
+        if cut >= 12:
+            text = text[:cut].strip()
+
     return text[:1500]
 
 
 async def generate_reply(
     context_text: str,
     lore_snippets: Sequence[str] | None = None,
-    max_tokens: int = 140,
+    max_tokens: int = 110,
     temperature: float = 0.85,
 ) -> str | None:
     """
-    Generate a response from the local Ollama server.
-    Returns None if LLM_ENABLED is False, Ollama is unreachable, or generation fails,
+    Generate a response from the local Ollama or llama-server backend.
+    Returns None if LLM_ENABLED is False, backend is unreachable, or generation fails,
     so callers can fall back cleanly to Markov.
     """
     if not Config.LLM_ENABLED:
@@ -145,16 +169,19 @@ async def generate_reply(
     if not context_text or not context_text.strip():
         return None
 
+    user_content = build_user_prompt(context_text, lore_snippets)
+
     if Config.LLM_API_STYLE == "openai":
         url = f"{Config.OLLAMA_URL}/v1/chat/completions"
         payload = {
             "model": Config.OLLAMA_MODEL,
             "messages": [
-                {"role": "system", "content": build_system_prompt(lore_snippets)},
-                {"role": "user", "content": context_text},
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
             ],
             "temperature": temperature,
             "top_p": 0.9,
+            "min_p": 0.05,
             "repeat_penalty": 1.15,
             "max_tokens": max_tokens,
         }
@@ -165,12 +192,13 @@ async def generate_reply(
             "stream": False,
             "keep_alive": "30m",
             "messages": [
-                {"role": "system", "content": build_system_prompt(lore_snippets)},
-                {"role": "user", "content": context_text},
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
             ],
             "options": {
                 "temperature": temperature,
                 "top_p": 0.9,
+                "min_p": 0.05,
                 "repeat_penalty": 1.15,
                 "num_predict": max_tokens,
             },
@@ -189,12 +217,15 @@ async def generate_reply(
         logger.warning("LLM request failed (%s) — falling back to Markov", e)
         return None
 
+    hit_limit = False
     if Config.LLM_API_STYLE == "openai":
         choices = data.get("choices") or []
         raw_reply = ((choices[0].get("message") or {}).get("content", "")) if choices else ""
+        hit_limit = bool(choices and choices[0].get("finish_reason") == "length")
     else:
         raw_reply = (data.get("message") or {}).get("content", "")
-    cleaned = _clean_generated_reply(raw_reply)
+        hit_limit = data.get("done_reason") == "length"
+    cleaned = _clean_generated_reply(raw_reply, hit_token_limit=hit_limit)
     if not cleaned:
         logger.warning("Ollama returned empty reply — falling back to Markov")
         return None

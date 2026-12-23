@@ -23,9 +23,13 @@ class MessageScore:
     def __init__(self):
         self.model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device="cpu")
         self.dialog_tokenizer = AutoTokenizer.from_pretrained("microsoft/DialoGPT-small")
-        # The checkpoint is float16, which is very slow on CPU. bfloat16 uses the same half
-        # memory of float16 but is fast on most CPUs; switch to torch.float32 if scoring is slow
-        self.dialog_model = AutoModelForCausalLM.from_pretrained("microsoft/DialoGPT-small", dtype=torch.bfloat16)
+        # Use float32 on CPU: CPUs without AVX-512 BF16 (like Ryzen 5000 / ARM) emulate
+        # bfloat16 in software (~10s/call), whereas float32 runs natively in ~0.3s.
+        self.dialog_model = AutoModelForCausalLM.from_pretrained(
+            "microsoft/DialoGPT-small",
+            dtype=torch.float32,
+            use_kernels=False,
+        )
         self.dialog_model.eval()
 
     def get_model(self):
