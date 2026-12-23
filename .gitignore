@@ -6,6 +6,7 @@ retep.db
 # Training artifacts, datasets, and model weights (large / private)
 training/data/
 training/outputs/
+training/tools/
 training/redacted_terms.txt
 *.gguf
 *.safetensors
@@ -15,6 +16,7 @@ rag_index/
 __pycache__/
 *.pyc
 .venv/
+.venv-train/
 venv/
 
 # Logs
