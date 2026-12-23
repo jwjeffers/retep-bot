@@ -25,6 +25,8 @@ PYTHON_EXE = ROOT_DIR / ".venv-train" / "Scripts" / "python.exe"
 BOT_SCRIPT = ROOT_DIR / "bot.py"
 LLAMA_SERVER_EXE = ROOT_DIR / "training" / "tools" / "llama_cpp" / "bin" / "llama-server.exe"
 GGUF_MODEL = ROOT_DIR / "training" / "outputs" / "retep-3b" / "retep-3b-q4_k_m.gguf"
+ICON_FILE = ROOT_DIR / "retep.ico"
+UI_LOG_FILE = ROOT_DIR / "retep_ui.log"
 LLM_HEALTH_URL = "http://127.0.0.1:8080/health"
 LLM_CHAT_URL = "http://127.0.0.1:8080"
 
@@ -118,6 +120,11 @@ class RetepControlApp:
 
         self._icon = _make_taskbar_icon(self.root)
         self.root.iconphoto(True, self._icon)
+        if ICON_FILE.exists():
+            try:
+                self.root.iconbitmap(str(ICON_FILE))
+            except Exception:
+                pass
 
         self.llm_proc: subprocess.Popen | None = None
         self.bot_proc: subprocess.Popen | None = None
@@ -128,9 +135,17 @@ class RetepControlApp:
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        # Center on screen and briefly pop to front so it's immediately visible
+        self.root.update_idletasks()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        x = max(40, (sw - 760) // 2)
+        y = max(40, (sh - 500) // 2)
+        self.root.geometry(f"760x500+{x}+{y}")
         self.root.deiconify()
+        self.root.attributes("-topmost", True)
         self.root.lift()
-        self.root.update()
+        self.root.after(1200, lambda: self.root.attributes("-topmost", False))
 
         threading.Thread(target=self._health_worker, daemon=True).start()
         self._poll_logs()
@@ -439,13 +454,27 @@ def _acquire_single_instance_lock() -> socket.socket | None:
 
 
 def main() -> None:
+    # Give the app its own Windows Taskbar AppUserModelID so it shows our Retep icon cleanly
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Retep.ControlPanel.1")
+        except Exception:
+            pass
+
     lock_sock = _acquire_single_instance_lock()
     if lock_sock is None:
         return  # Another Retep Control Panel is already open
-    root = tk.Tk()
-    RetepControlApp(root, auto_start=True)
-    root.mainloop()
-    lock_sock.close()
+    try:
+        root = tk.Tk()
+        RetepControlApp(root, auto_start=True)
+        root.mainloop()
+    except Exception:
+        import traceback
+        UI_LOG_FILE.write_text(traceback.format_exc(), encoding="utf-8")
+        raise
+    finally:
+        lock_sock.close()
 
 
 if __name__ == "__main__":
