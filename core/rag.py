@@ -53,7 +53,7 @@ def _warmup_sync(guild_ids: list[int]) -> None:
     """Pre-load the MiniLM model and guild RAG indices into RAM at startup."""
     _get_embedder()
     for gid in guild_ids:
-        _load_index(gid)
+        _load_guild_index(gid)
 
 
 async def warmup(guild_ids: list[int]) -> None:
