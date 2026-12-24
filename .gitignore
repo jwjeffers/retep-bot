@@ -26,6 +26,7 @@ venv/
 # Windows startup (local only)
 start_bot.bat
 start_bot.vbs
+retep_ui_prefs.json
 
 # IDE
 .vscode/

@@ -12,6 +12,7 @@ Hooks into discord.py 2.7.1's VoiceConnectionState:
 
 import asyncio
 import logging
+import os
 import re
 import struct
 import threading
@@ -78,13 +79,14 @@ def _get_whisper():
         from faster_whisper import WhisperModel
 
         model_size = Config.STT_MODEL
-        logger.info("Loading faster-whisper '%s' on CPU (int8, 0%% GPU)...", model_size)
+        stt_threads = 1 if os.getenv("RETEP_GAME_MODE") == "1" else 2
+        logger.info("Loading faster-whisper '%s' on CPU (int8, %d thread(s), 0%% GPU)...", model_size, stt_threads)
         try:
             _whisper_model = WhisperModel(
                 model_size,
                 device="cpu",
                 compute_type="int8",
-                cpu_threads=2,
+                cpu_threads=stt_threads,
                 local_files_only=True,
             )
         except Exception:
@@ -92,7 +94,7 @@ def _get_whisper():
                 model_size,
                 device="cpu",
                 compute_type="int8",
-                cpu_threads=2,
+                cpu_threads=stt_threads,
             )
         logger.info("faster-whisper '%s' ready!", model_size)
         return _whisper_model

@@ -7,6 +7,7 @@ stop, restart, and monitor both the local CPU-only llama-server (Retep 3B QLoRA)
 and the Retep Discord bot, with live log streaming and clean process shutdown.
 """
 
+import json
 import os
 import queue
 import socket
@@ -32,10 +33,12 @@ MODEL_OPTIONS: dict[str, Path] = {
 }
 ICON_FILE = ROOT_DIR / "retep.ico"
 UI_LOG_FILE = ROOT_DIR / "retep_ui.log"
+PREFS_FILE = ROOT_DIR / "retep_ui_prefs.json"
 LLM_HEALTH_URL = "http://127.0.0.1:8080/health"
 LLM_CHAT_URL = "http://127.0.0.1:8080"
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000 if sys.platform == "win32" else 0
 
 # Discord-inspired dark theme palette
 BG_MAIN = "#1e1f22"
@@ -137,8 +140,14 @@ class RetepControlApp:
         self._llm_healthy = False
         self._closing = False
         self._log_queue: queue.Queue[str] = queue.Queue()
-        default_model = "Retep 8B (Smart — 4.7 GB)" if GGUF_8B.exists() else "Retep 3B (Fast — 1.88 GB)"
+        prefs = self._load_prefs()
+        default_model = prefs.get("model") or (
+            "Retep 8B (Smart — 4.7 GB)" if GGUF_8B.exists() else "Retep 3B (Fast — 1.88 GB)"
+        )
+        if default_model not in MODEL_OPTIONS or not MODEL_OPTIONS[default_model].exists():
+            default_model = "Retep 8B (Smart — 4.7 GB)" if GGUF_8B.exists() else "Retep 3B (Fast — 1.88 GB)"
         self._model_var = tk.StringVar(value=default_model)
+        self._game_mode: bool = bool(prefs.get("game_mode", False))
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -189,17 +198,43 @@ class RetepControlApp:
             bg=BG_MAIN,
         ).pack(anchor="w")
 
-        tk.Label(
+        self.subtitle_lbl = tk.Label(
             title_frame,
-            text="QLoRA LLM + Lore RAG + VC TTS  •  CPU-only (0% GPU VRAM — safe for gaming)",
+            text=self._subtitle_text(),
             font=("Segoe UI", 9),
             fg=FG_MUTED,
             bg=BG_MAIN,
-        ).pack(anchor="w")
+        )
+        self.subtitle_lbl.pack(anchor="w")
+
+        # Right-side controls: Game Mode toggle + Brain selector
+        controls_right = tk.Frame(header, bg=BG_MAIN)
+        controls_right.pack(side="right")
+
+        game_frame = tk.Frame(controls_right, bg=BG_MAIN)
+        game_frame.pack(side="left", padx=(0, 12))
+        tk.Label(
+            game_frame, text="PERFORMANCE",
+            font=("Segoe UI", 7, "bold"), fg=FG_MUTED, bg=BG_MAIN,
+        ).pack(anchor="e")
+        self.game_btn = tk.Button(
+            game_frame,
+            text="",
+            command=self.toggle_game_mode,
+            fg="#ffffff",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        )
+        self.game_btn.pack(anchor="e", pady=(2, 0))
+        self._refresh_game_btn()
 
         # Brain selector (auto-picks 8B once exported, or lets you swap 3B / 8B anytime)
-        model_frame = tk.Frame(header, bg=BG_MAIN)
-        model_frame.pack(side="right")
+        model_frame = tk.Frame(controls_right, bg=BG_MAIN)
+        model_frame.pack(side="left")
         tk.Label(
             model_frame, text="ACTIVE BRAIN",
             font=("Segoe UI", 7, "bold"), fg=FG_MUTED, bg=BG_MAIN,
@@ -361,7 +396,8 @@ class RetepControlApp:
             if llm_healthy:
                 sel = self._model_var.get()
                 tag = "8B QLoRA" if "8B" in sel and GGUF_8B.exists() else "3B QLoRA"
-                self.llm_status_lbl.configure(text=f"● Online ({tag})", fg=ACCENT_GREEN)
+                mode_tag = " • Game Mode" if self._game_mode else ""
+                self.llm_status_lbl.configure(text=f"● Online ({tag}{mode_tag})", fg=ACCENT_GREEN)
             else:
                 self.llm_status_lbl.configure(text="● Loading model...", fg=ACCENT_YELLOW)
         else:
@@ -378,6 +414,48 @@ class RetepControlApp:
 
         self.root.after(500, self._poll_status)
 
+    def _load_prefs(self) -> dict:
+        try:
+            if PREFS_FILE.exists():
+                return json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        return {}
+
+    def _save_prefs(self) -> None:
+        try:
+            PREFS_FILE.write_text(
+                json.dumps({"model": self._model_var.get(), "game_mode": self._game_mode}, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _subtitle_text(self) -> str:
+        if self._game_mode:
+            return "GAME MODE ON  •  Low CPU priority (4 threads) • 0% GPU VRAM (max FPS)"
+        return "Normal Mode  •  Full CPU speed (6/12 threads) • 0% GPU VRAM"
+
+    def _refresh_game_btn(self) -> None:
+        if self._game_mode:
+            self.game_btn.configure(text="Game Mode: ON", bg=ACCENT_GREEN, activebackground=ACCENT_GREEN)
+        else:
+            self.game_btn.configure(text="Game Mode: OFF", bg=BTN_NEUTRAL, activebackground=BTN_NEUTRAL)
+        if hasattr(self, "subtitle_lbl"):
+            self.subtitle_lbl.configure(text=self._subtitle_text())
+
+    def toggle_game_mode(self) -> None:
+        """Toggle low-overhead Game Mode (Below Normal CPU priority, capped threads, 0% GPU)."""
+        self._game_mode = not self._game_mode
+        self._save_prefs()
+        self._refresh_game_btn()
+        state_lbl = "ON (4 threads, low CPU priority, 0% GPU)" if self._game_mode else "OFF (full CPU speed)"
+        self._append_log(f"[UI] Game Mode -> {state_lbl}")
+        running = (self.bot_proc is not None and self.bot_proc.poll() is None) or self._llm_healthy
+        if running:
+            self._append_log("[UI] Applying Game Mode settings — restarting Retep...")
+            self.restart_retep()
+
     def _selected_gguf(self) -> Path:
         chosen = MODEL_OPTIONS.get(self._model_var.get(), GGUF_3B)
         if chosen.exists():
@@ -393,6 +471,7 @@ class RetepControlApp:
             self._append_log(f"[UI] {selection} isn't exported yet ({path.name}) — staying on 3B until ready.")
             self._model_var.set("Retep 3B (Fast — 1.88 GB)")
             return
+        self._save_prefs()
         self._append_log(f"[UI] Switched active brain to {selection} — restarting Retep...")
         self.restart_retep()
 
@@ -418,13 +497,18 @@ class RetepControlApp:
 
     def _start_worker(self) -> None:
         try:
+            proc_flags = CREATE_NO_WINDOW | (BELOW_NORMAL_PRIORITY_CLASS if self._game_mode else 0)
+            llm_threads = "4" if self._game_mode else "6"
+            llm_batch_threads = "6" if self._game_mode else "12"
+            mode_desc = "Game Mode (4/6 threads, low priority, 0% GPU)" if self._game_mode else "CPU-only (6/12 threads, 0% GPU)"
+
             # 1. Start llama-server if not already running
             if not _is_llm_healthy():
                 gguf_path = self._selected_gguf()
                 if not LLAMA_SERVER_EXE.exists() or not gguf_path.exists():
                     self._append_log(f"[UI] ERROR: llama-server.exe or {gguf_path.name} missing!")
                 else:
-                    self._append_log(f"[UI] Starting {gguf_path.name} (CPU-only, 0% GPU)...")
+                    self._append_log(f"[UI] Starting {gguf_path.name} — {mode_desc}...")
                     self.llm_proc = subprocess.Popen(
                         [
                             str(LLAMA_SERVER_EXE),
@@ -432,17 +516,17 @@ class RetepControlApp:
                             "--host", "127.0.0.1",
                             "--port", "8080",
                             "--ctx-size", "2048",
-                            "--threads", "6",
-                            "--threads-batch", "12",
+                            "--threads", llm_threads,
+                            "--threads-batch", llm_batch_threads,
                             "--flash-attn", "on",
                             "--cache-reuse", "64",
                         ],
                         cwd=str(ROOT_DIR),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        creationflags=CREATE_NO_WINDOW,
+                        creationflags=proc_flags,
                     )
-                    for _ in range(25):
+                    for _ in range(30):
                         if _is_llm_healthy():
                             self._append_log("[UI] LLM Brain ready on http://127.0.0.1:8080")
                             break
@@ -457,6 +541,7 @@ class RetepControlApp:
                 env = os.environ.copy()
                 env["PYTHONUNBUFFERED"] = "1"
                 env["PYTHONIOENCODING"] = "utf-8"
+                env["RETEP_GAME_MODE"] = "1" if self._game_mode else "0"
                 self.bot_proc = subprocess.Popen(
                     [str(py_bin), str(BOT_SCRIPT)],
                     cwd=str(ROOT_DIR),
@@ -466,7 +551,7 @@ class RetepControlApp:
                     encoding="utf-8",
                     errors="replace",
                     env=env,
-                    creationflags=CREATE_NO_WINDOW,
+                    creationflags=proc_flags,
                 )
                 threading.Thread(
                     target=self._stream_output,
