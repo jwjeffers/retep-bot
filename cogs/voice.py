@@ -347,7 +347,6 @@ class VoiceCog(commands.Cog):
         humans = [m for m in vc.channel.members if not m.bot]
         if not humans:
             logger.info("Everyone left VC #%s — disconnecting Retep", vc.channel.name)
-            self._guild_listen[member.guild.id] = False
             self._stop_listener(member.guild.id)
             try:
                 await vc.disconnect()
@@ -450,7 +449,6 @@ class VoiceCog(commands.Cog):
     async def leave_command(self, interaction: discord.Interaction):
         vc = interaction.guild.voice_client if interaction.guild else None
         if interaction.guild_id is not None:
-            self._guild_listen[interaction.guild_id] = False
             self._stop_listener(interaction.guild_id)
             self._vc_history.pop(interaction.guild_id, None)
         if vc and vc.is_connected():
