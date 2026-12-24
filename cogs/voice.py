@@ -1,5 +1,5 @@
 from __future__ import annotations
-"""Voice cog — joins the caller's VC and speaks Retep replies using edge-tts."""
+"""Voice cog — VC TTS via edge-tts + voice-activated wake-word listening via faster-whisper."""
 
 import asyncio
 import logging
@@ -7,11 +7,14 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from core import llm, rag
 from core.config import Config
+from core.voice_recv import VoiceListener, matches_wake_word, normalize_wake_word
 
 logger = logging.getLogger(__name__)
 
@@ -68,15 +71,21 @@ def clean_for_tts(text: str, max_chars: int = 350) -> str:
 
 
 class VoiceCog(commands.Cog):
-    """Joins a user's voice channel and speaks Retep's replies via edge-tts."""
+    """Joins a user's voice channel, speaks via edge-tts, and listens for 'Retep' wake words."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self._ffmpeg_exe = _resolve_ffmpeg()
         self._guild_enabled: dict[int, bool] = {}
+        self._guild_listen: dict[int, bool] = {}
         self._guild_voice: dict[int, str] = {}
         self._queues: dict[int, asyncio.Queue[tuple[discord.VoiceChannel, str]]] = {}
         self._workers: dict[int, asyncio.Task] = {}
+        self._listeners: dict[int, VoiceListener] = {}
+        # Rolling spoken transcript per guild for multi-turn VC context
+        self._vc_history: dict[int, list[dict[str, str]]] = {}
+        self._last_voice_reply: dict[int, float] = {}
+        self._reply_locks: dict[int, asyncio.Lock] = {}
 
         if not self._ffmpeg_exe:
             logger.warning("ffmpeg not found — VC TTS playback will be unavailable")
@@ -84,10 +93,16 @@ class VoiceCog(commands.Cog):
     def is_enabled(self, guild_id: int) -> bool:
         return self._guild_enabled.get(guild_id, Config.TTS_ENABLED)
 
+    def is_listen_enabled(self, guild_id: int) -> bool:
+        return self._guild_listen.get(guild_id, Config.VOICE_LISTEN_ENABLED)
+
     def get_voice(self, guild_id: int) -> str:
         return self._guild_voice.get(guild_id, Config.TTS_VOICE)
 
     async def cog_unload(self) -> None:
+        for listener in list(self._listeners.values()):
+            listener.stop()
+        self._listeners.clear()
         for task in self._workers.values():
             task.cancel()
         self._workers.clear()
@@ -96,6 +111,86 @@ class VoiceCog(commands.Cog):
                 await vc.disconnect(force=True)
             except Exception:
                 pass
+
+    def _stop_listener(self, guild_id: int) -> None:
+        listener = self._listeners.pop(guild_id, None)
+        if listener is not None:
+            listener.stop()
+
+    def _start_listener_if_enabled(self, vc: discord.VoiceClient) -> None:
+        guild_id = vc.guild.id
+        if not self.is_listen_enabled(guild_id) or not self.bot.user:
+            return
+        existing = self._listeners.get(guild_id)
+        if existing is not None and existing.vc is vc and existing._running:
+            return
+        self._stop_listener(guild_id)
+
+        async def _handle_utterance(user_id: int, transcript: str) -> None:
+            await self._on_vc_utterance(vc.guild, vc.channel, user_id, transcript)
+
+        listener = VoiceListener(
+            vc=vc,
+            bot_user_id=self.bot.user.id,
+            on_utterance=_handle_utterance,
+            is_bot_speaking=lambda: vc.is_playing(),
+        )
+        listener.start()
+        self._listeners[guild_id] = listener
+
+    def _append_vc_turn(self, guild_id: int, role: str, content: str) -> None:
+        hist = self._vc_history.setdefault(guild_id, [])
+        if hist and hist[-1]["role"] == role:
+            hist[-1]["content"] = f"{hist[-1]['content']}\n{content}"[-900:]
+        else:
+            hist.append({"role": role, "content": content})
+        if len(hist) > 10:
+            del hist[:-10]
+
+    async def _on_vc_utterance(
+        self,
+        guild: discord.Guild,
+        channel: discord.VoiceChannel,
+        user_id: int,
+        transcript: str,
+    ) -> None:
+        """Record spoken VC context and reply aloud if someone addressed Retep."""
+        member = guild.get_member(user_id)
+        display_name = member.display_name if member else "Friend"
+        normalized = normalize_wake_word(transcript)
+        triggered = matches_wake_word(transcript)
+
+        logger.info("VC heard %s in #%s%s: %s", display_name, channel.name, " [WAKE]" if triggered else "", normalized)
+        self._append_vc_turn(guild.id, "user", f"{display_name}: {normalized}")
+
+        if not triggered:
+            return
+        if not self.is_listen_enabled(guild.id) or not Config.LLM_ENABLED:
+            return
+
+        now = time.monotonic()
+        if now - self._last_voice_reply.get(guild.id, 0.0) < 2.0:
+            return
+
+        lock = self._reply_locks.setdefault(guild.id, asyncio.Lock())
+        if lock.locked():
+            return
+
+        async with lock:
+            self._last_voice_reply[guild.id] = time.monotonic()
+            # Snapshot multi-turn VC context
+            turns = [dict(t) for t in self._vc_history.get(guild.id, [])]
+            lore = []
+            if Config.RAG_ENABLED:
+                try:
+                    lore = await rag.retrieve_lore(guild.id, normalized)
+                except Exception:
+                    lore = []
+            reply = await llm.generate_reply(turns, lore_snippets=lore, max_tokens=90)
+            if not reply:
+                return
+            self._append_vc_turn(guild.id, "assistant", reply)
+            self.enqueue_reply(channel, reply)
 
     def enqueue_reply(self, voice_channel: discord.VoiceChannel, text: str) -> bool:
         """Queue a Retep text reply to be spoken in the user's voice channel (non-blocking)."""
@@ -125,9 +220,11 @@ class VoiceCog(commands.Cog):
                 if vc.channel != channel:
                     await vc.move_to(channel)
                     await self._wait_for_dave_ready(vc)
+                self._start_listener_if_enabled(vc)
                 return vc
             vc = await channel.connect(timeout=15.0, reconnect=True)
             await self._wait_for_dave_ready(vc)
+            self._start_listener_if_enabled(vc)
             return vc
         except Exception as e:
             logger.warning("Failed to join VC #%s: %s", channel.name, e)
@@ -143,7 +240,6 @@ class VoiceCog(commands.Cog):
             if getattr(conn, "can_encrypt", False):
                 return
             if getattr(conn, "dave_protocol_version", 0) == 0 and getattr(conn, "dave_session", None) is None:
-                # Non-DAVE call — brief settle so Discord registers our join
                 await asyncio.sleep(0.25)
                 return
             await asyncio.sleep(0.05)
@@ -185,11 +281,16 @@ class VoiceCog(commands.Cog):
                 try:
                     channel, speech = await asyncio.wait_for(q.get(), timeout=idle_timeout)
                 except asyncio.TimeoutError:
-                    # Disconnect cleanly after sitting idle
+                    # If actively voice-listening with humans still in VC, stay connected!
                     guild = self.bot.get_guild(guild_id)
                     vc = guild.voice_client if guild else None
+                    if vc and vc.is_connected() and self.is_listen_enabled(guild_id):
+                        humans = [m for m in vc.channel.members if not m.bot]
+                        if humans:
+                            continue
                     if vc and vc.is_connected() and not vc.is_playing():
                         logger.info("Leaving VC #%s after %ds idle", vc.channel.name, idle_timeout)
+                        self._stop_listener(guild_id)
                         await vc.disconnect()
                     return
 
@@ -235,6 +336,7 @@ class VoiceCog(commands.Cog):
         humans = [m for m in vc.channel.members if not m.bot]
         if not humans:
             logger.info("Everyone left VC #%s — disconnecting Retep", vc.channel.name)
+            self._stop_listener(member.guild.id)
             try:
                 await vc.disconnect()
             except Exception:
@@ -267,14 +369,50 @@ class VoiceCog(commands.Cog):
             self._guild_voice[guild_id] = voice.value
 
         status = "ON" if self.is_enabled(guild_id) else "OFF"
+        listen_status = "ON" if self.is_listen_enabled(guild_id) else "OFF"
         active_voice = self.get_voice(guild_id)
         await interaction.response.send_message(
-            f"**Retep VC TTS:** `{status}` • **Voice:** `{active_voice}`\n"
-            f"Ping `@Retep` (or `/ask`) while in a voice call and I'll hop in and read my reply out loud.",
+            f"**Retep VC TTS:** `{status}` • **Voice-Activated Listening:** `{listen_status}` • **Voice:** `{active_voice}`\n"
+            f"Say **\"Retep, ...\"** in VC (after `/join` or a ping) and I'll reply out loud!",
             ephemeral=True,
         )
 
-    @app_commands.command(name="join", description="Bring Retep into your current voice channel")
+    @app_commands.command(name="listen", description="Turn voice-activated 'Hey Retep' listening on or off in VC")
+    @app_commands.describe(enabled="Enable or disable Retep listening for its name in voice calls")
+    async def listen_command(self, interaction: discord.Interaction, enabled: bool):
+        guild_id = interaction.guild_id
+        if guild_id is None:
+            await interaction.response.send_message("Use `/listen` inside a server!", ephemeral=True)
+            return
+
+        self._guild_listen[guild_id] = enabled
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if enabled:
+            if vc and vc.is_connected():
+                self._start_listener_if_enabled(vc)
+            elif isinstance(interaction.user, discord.Member) and interaction.user.voice and interaction.user.voice.channel:
+                await interaction.response.defer(ephemeral=True)
+                joined = await self._ensure_connected(interaction.user.voice.channel)
+                if joined:
+                    await interaction.followup.send(
+                        f"Joined **{interaction.user.voice.channel.name}** and listening! Just say **\"{Config.BOT_NAME}, ...\"** out loud.",
+                        ephemeral=True,
+                    )
+                    return
+                await interaction.followup.send("Couldn't join your VC!", ephemeral=True)
+                return
+            await interaction.response.send_message(
+                f"Voice-activated listening is **ON**! Say **\"{Config.BOT_NAME}, ...\"** whenever I'm in VC.",
+                ephemeral=True,
+            )
+        else:
+            self._stop_listener(guild_id)
+            await interaction.response.send_message(
+                "Voice-activated listening is **OFF** (I'll still speak when `@Retep` is pinged in chat).",
+                ephemeral=True,
+            )
+
+    @app_commands.command(name="join", description="Bring Retep into your current voice channel (and listen for 'Retep')")
     async def join_command(self, interaction: discord.Interaction):
         member = interaction.user
         if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
@@ -283,7 +421,8 @@ class VoiceCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         vc = await self._ensure_connected(member.voice.channel)
         if vc:
-            await interaction.followup.send(f"Joined **{member.voice.channel.name}**!", ephemeral=True)
+            listen_note = f' Say **"{Config.BOT_NAME}, ..."** to talk to me!' if self.is_listen_enabled(interaction.guild_id) else ""
+            await interaction.followup.send(f"Joined **{member.voice.channel.name}**!{listen_note}", ephemeral=True)
         else:
             await interaction.followup.send(
                 "Couldn't join your voice channel — make sure I have **Connect** and **Speak** permissions!",
@@ -293,8 +432,10 @@ class VoiceCog(commands.Cog):
     @app_commands.command(name="leave", description="Disconnect Retep from voice chat")
     async def leave_command(self, interaction: discord.Interaction):
         vc = interaction.guild.voice_client if interaction.guild else None
+        if interaction.guild_id is not None:
+            self._stop_listener(interaction.guild_id)
+            self._vc_history.pop(interaction.guild_id, None)
         if vc and vc.is_connected():
-            # Drain any pending speech in the queue
             q = self._queues.get(interaction.guild_id)
             if q:
                 while not q.empty():

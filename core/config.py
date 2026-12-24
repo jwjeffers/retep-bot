@@ -46,10 +46,12 @@ class Config:
     RAG_TOP_K: int = int(os.getenv("RAG_TOP_K", "3"))
     RAG_MIN_SCORE: float = float(os.getenv("RAG_MIN_SCORE", "0.42"))
 
-    # Voice Channel Text-to-Speech (edge-tts)
+    # Voice Channel Text-to-Speech (edge-tts) & Voice-Activated Listening (faster-whisper)
     TTS_ENABLED: bool = _env_bool("TTS_ENABLED", False)
     TTS_VOICE: str = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
     TTS_IDLE_TIMEOUT: int = int(os.getenv("TTS_IDLE_TIMEOUT", "300"))
+    VOICE_LISTEN_ENABLED: bool = _env_bool("VOICE_LISTEN_ENABLED", False)
+    STT_MODEL: str = os.getenv("STT_MODEL", "tiny.en")
 
     @classmethod
     def validate(cls) -> list[str]:

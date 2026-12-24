@@ -223,3 +223,37 @@ def test_tts_cleaning_and_dashboard_generation(tmp_path: Path):
     html = out.read_text(encoding="utf-8")
     assert "Inside Retep" in html
     assert "__METRICS_JSON__" not in html
+
+
+def test_voice_recv_rtp_decryption_and_wake_word():
+    import struct
+    import nacl.secret
+    from core import voice_recv
+
+    # Wake-word detection & phonetic normalization
+    assert voice_recv.matches_wake_word("hey retep what should we play")
+    assert voice_recv.matches_wake_word("yo re-tap are you awake")
+    assert not voice_recv.matches_wake_word("lets queue aram right now")
+    assert voice_recv.normalize_wake_word("hey retap who inted") == "hey Retep who inted"
+
+    # Round-trip AEAD XChaCha20-Poly1305 rtpsize WITH 1-word RTP header extension
+    key = bytes(range(32))
+    ssrc = 424242
+    header = bytearray(16)
+    header[0] = 0x90  # V=2, X=1 (extension present), CC=0
+    header[1] = 0x78  # Opus payload type 120
+    struct.pack_into(">H", header, 2, 1)
+    struct.pack_into(">I", header, 4, 960)
+    struct.pack_into(">I", header, 8, ssrc)
+    struct.pack_into(">HH", header, 12, 0xBEDE, 1)  # 1x 32-bit extension word
+
+    ext_body = b"\x10\x20\x30\x40"
+    fake_opus = b"\xde\xad\xbe\xef\x11\x22"
+    nonce_prefix = struct.pack(">I", 7)
+    nonce = nonce_prefix + b"\x00" * 20
+    box = nacl.secret.Aead(key)
+    ct = box.encrypt(ext_body + fake_opus, bytes(header), nonce).ciphertext
+    packet = bytes(header) + ct + nonce_prefix
+
+    res = voice_recv.decrypt_rtp_packet(packet, key, "aead_xchacha20_poly1305_rtpsize")
+    assert res == (ssrc, fake_opus)
