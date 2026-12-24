@@ -77,12 +77,21 @@ def _get_whisper():
 
         model_size = Config.STT_MODEL
         logger.info("Loading faster-whisper '%s' on CPU (int8, 0%% GPU)...", model_size)
-        _whisper_model = WhisperModel(
-            model_size,
-            device="cpu",
-            compute_type="int8",
-            cpu_threads=2,
-        )
+        try:
+            _whisper_model = WhisperModel(
+                model_size,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=2,
+                local_files_only=True,
+            )
+        except Exception:
+            _whisper_model = WhisperModel(
+                model_size,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=2,
+            )
         logger.info("faster-whisper '%s' ready!", model_size)
         return _whisper_model
 

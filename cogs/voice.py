@@ -7,7 +7,10 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
+import wave
+from pathlib import Path
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -18,16 +21,21 @@ from core.voice_recv import ListeningVoiceClient, VoiceListener, matches_wake_wo
 
 logger = logging.getLogger(__name__)
 
-# Curated natural Microsoft neural voices (free via edge-tts, 0% GPU)
+_PIPER_VOICES_DIR = Path(__file__).resolve().parent.parent / "training" / "tools" / "piper_voices"
+_DEFAULT_PIPER_MODEL = "en_US-ryan-medium"
+_piper_cache: dict[str, object] = {}
+_piper_lock = threading.Lock()
+
+# Curated natural voices (Microsoft edge-tts + 100% local offline Piper fallback)
 VOICE_CHOICES: list[tuple[str, str]] = [
-    ("Andrew (Natural Casual)", "en-US-AndrewNeural"),
-    ("Guy (Classic Male)", "en-US-GuyNeural"),
-    ("Brian (Chill Male)", "en-US-BrianNeural"),
-    ("Christopher (Deep Male)", "en-US-ChristopherNeural"),
-    ("Steffan (Dry / Deadpan)", "en-US-SteffanNeural"),
-    ("Ryan (British Male)", "en-GB-RyanNeural"),
-    ("Jenny (Friendly Female)", "en-US-JennyNeural"),
-    ("Aria (Expressive Female)", "en-US-AriaNeural"),
+    ("Andrew (Edge Natural Male)", "en-US-AndrewNeural"),
+    ("Piper Ryan (Offline / Uncensored)", f"piper:{_DEFAULT_PIPER_MODEL}"),
+    ("Guy (Edge Classic Male)", "en-US-GuyNeural"),
+    ("Brian (Edge Chill Male)", "en-US-BrianNeural"),
+    ("Christopher (Edge Deep Male)", "en-US-ChristopherNeural"),
+    ("Steffan (Edge Dry / Deadpan)", "en-US-SteffanNeural"),
+    ("Ryan (Edge British Male)", "en-GB-RyanNeural"),
+    ("Jenny (Edge Friendly Female)", "en-US-JennyNeural"),
 ]
 
 _RE_CUSTOM_EMOJI = re.compile(r"<a?:[A-Za-z0-9_]+:\d+>")
@@ -255,14 +263,27 @@ class VoiceCog(commands.Cog):
                 return
             await asyncio.sleep(0.05)
 
-    async def _synthesize_to_temp(self, text: str, voice: str) -> str:
-        import edge_tts
+    def _synthesize_piper_sync(self, text: str, model_name: str = _DEFAULT_PIPER_MODEL) -> str:
+        """Synthesize speech 100% locally via piper-tts (offline, uncensored, 0% GPU)."""
+        onnx_path = _PIPER_VOICES_DIR / f"{model_name}.onnx"
+        if not onnx_path.exists():
+            raise FileNotFoundError(f"Piper voice model not found: {onnx_path}")
 
-        fd, tmp_path = tempfile.mkstemp(prefix="retep_tts_", suffix=".mp3")
+        with _piper_lock:
+            voice_obj = _piper_cache.get(model_name)
+            if voice_obj is None:
+                try:
+                    from piper_tts import PiperVoice
+                except ImportError:
+                    from piper import PiperVoice
+                voice_obj = PiperVoice.load(str(onnx_path))
+                _piper_cache[model_name] = voice_obj
+
+        fd, tmp_path = tempfile.mkstemp(prefix="retep_piper_", suffix=".wav")
         os.close(fd)
         try:
-            comm = edge_tts.Communicate(text, voice)
-            await comm.save(tmp_path)
+            with wave.open(tmp_path, "wb") as wf:
+                voice_obj.synthesize_wav(text, wf)
             return tmp_path
         except Exception:
             try:
@@ -270,6 +291,30 @@ class VoiceCog(commands.Cog):
             except OSError:
                 pass
             raise
+
+    async def _synthesize_to_temp(self, text: str, voice: str) -> str:
+        if voice.startswith("piper:"):
+            model_name = voice.split(":", 1)[1] or _DEFAULT_PIPER_MODEL
+            return await asyncio.to_thread(self._synthesize_piper_sync, text, model_name)
+
+        import edge_tts
+
+        fd, tmp_path = tempfile.mkstemp(prefix="retep_tts_", suffix=".mp3")
+        os.close(fd)
+        try:
+            comm = edge_tts.Communicate(text, voice)
+            await asyncio.wait_for(comm.save(tmp_path), timeout=4.5)
+            if os.path.getsize(tmp_path) > 0:
+                return tmp_path
+            raise RuntimeError("edge-tts wrote empty audio file")
+        except Exception as e:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            # Automatic local Piper fallback (handles Microsoft 1006 drops / profanity blocks!)
+            logger.warning("edge-tts failed (%s) — falling back to local Piper voice", e)
+            return await asyncio.to_thread(self._synthesize_piper_sync, text, _DEFAULT_PIPER_MODEL)
 
     async def _play_file(self, vc: discord.VoiceClient, audio_path: str) -> None:
         loop = asyncio.get_running_loop()
