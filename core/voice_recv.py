@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 import discord
+from discord.voice_state import VoiceConnectionState
 import nacl.secret
 import numpy as np
 
@@ -213,6 +214,42 @@ class _UserAudioBuffer:
     started_at: float = 0.0
 
 
+class ListeningVoiceClient(discord.VoiceClient):
+    """VoiceClient subclass that captures SSRC -> user_id mappings from initial handshake."""
+
+    def __init__(self, client: discord.Client, channel: discord.abc.Connectable) -> None:
+        self.ssrc_to_user: dict[int, int] = {}
+        super().__init__(client, channel)
+
+    def create_connection_state(self) -> VoiceConnectionState:
+        return VoiceConnectionState(self, hook=self._on_voice_ws_msg)
+
+    async def _on_voice_ws_msg(self, ws, msg: dict) -> None:
+        try:
+            op = msg.get("op")
+            data = msg.get("d") or {}
+            if op == 5 and "ssrc" in data and "user_id" in data:
+                uid = int(data["user_id"])
+                ssrc = int(data["ssrc"])
+                if self.user is None or uid != self.user.id:
+                    if self.ssrc_to_user.get(ssrc) != uid:
+                        logger.info("Voice SSRC mapped (OP 5): ssrc=%s -> user_id=%s", ssrc, uid)
+                    self.ssrc_to_user[ssrc] = uid
+            elif op == 12 and "audio_ssrc" in data and "user_id" in data:
+                uid = int(data["user_id"])
+                ssrc = int(data["audio_ssrc"])
+                if ssrc and (self.user is None or uid != self.user.id):
+                    if self.ssrc_to_user.get(ssrc) != uid:
+                        logger.info("Voice SSRC mapped (OP 12): ssrc=%s -> user_id=%s", ssrc, uid)
+                    self.ssrc_to_user[ssrc] = uid
+            elif op == 13 and "user_id" in data:
+                uid = int(data["user_id"])
+                for s in [k for k, v in self.ssrc_to_user.items() if v == uid]:
+                    self.ssrc_to_user.pop(s, None)
+        except Exception as e:
+            logger.warning("Voice WS hook error: %s", e)
+
+
 class VoiceListener:
     """
     Attaches to a connected discord.VoiceClient, decrypts & decodes incoming VC
@@ -232,7 +269,9 @@ class VoiceListener:
         self.on_utterance = on_utterance
         self.is_bot_speaking = is_bot_speaking
 
-        self._ssrc_to_user: dict[int, int] = {}
+        self._ssrc_to_user: dict[int, int] = (
+            vc.ssrc_to_user if isinstance(vc, ListeningVoiceClient) else {}
+        )
         self._decoders: dict[int, discord.opus.Decoder] = {}
         self._buffers: dict[int, _UserAudioBuffer] = {}
         self._lock = threading.Lock()
@@ -240,7 +279,12 @@ class VoiceListener:
         self._monitor_task: asyncio.Task | None = None
         self._orig_hook = None
         self._bot_quiet_until: float = 0.0
-        self._logged_first_audio = False
+        self._logged_flags: set[str] = set()
+
+    def _log_once(self, key: str, msg: str, *args) -> None:
+        if key not in self._logged_flags:
+            self._logged_flags.add(key)
+            logger.info(msg, *args)
 
     def start(self) -> None:
         if self._running:
@@ -254,35 +298,34 @@ class VoiceListener:
             return
 
         self._running = True
-        self._orig_hook = conn.hook
+        # If not using ListeningVoiceClient, attach a fallback WS hook
+        if not isinstance(self.vc, ListeningVoiceClient):
+            self._orig_hook = conn.hook
 
-        async def _ws_hook(ws, msg: dict) -> None:
-            try:
-                op = msg.get("op")
-                data = msg.get("d") or {}
-                if op == 5 and "ssrc" in data and "user_id" in data:
-                    uid = int(data["user_id"])
-                    ssrc = int(data["ssrc"])
-                    if uid != self.bot_user_id:
-                        self._ssrc_to_user[ssrc] = uid
-                elif op == 13 and "user_id" in data:
-                    uid = int(data["user_id"])
-                    stale = [s for s, u in self._ssrc_to_user.items() if u == uid]
-                    for s in stale:
-                        self._ssrc_to_user.pop(s, None)
-                        self._decoders.pop(s, None)
-            except Exception:
-                pass
-            if self._orig_hook is not None:
-                await self._orig_hook(ws, msg)
+            async def _ws_hook(ws, msg: dict) -> None:
+                try:
+                    op = msg.get("op")
+                    data = msg.get("d") or {}
+                    if op == 5 and "ssrc" in data and "user_id" in data:
+                        uid = int(data["user_id"])
+                        ssrc = int(data["ssrc"])
+                        if uid != self.bot_user_id:
+                            self._ssrc_to_user[ssrc] = uid
+                except Exception:
+                    pass
+                if self._orig_hook is not None:
+                    await self._orig_hook(ws, msg)
 
-        conn.hook = _ws_hook
-        if getattr(conn, "ws", None) is not None:
-            conn.ws._hook = _ws_hook
+            conn.hook = _ws_hook
+            if getattr(conn, "ws", None) is not None:
+                conn.ws._hook = _ws_hook
 
         conn.add_socket_listener(self._on_udp_packet)
         self._monitor_task = asyncio.create_task(self._monitor_loop())
-        logger.info("VoiceListener active in VC #%s (wake word: '%s')", self.vc.channel.name, Config.BOT_NAME)
+        logger.info(
+            "VoiceListener active in VC #%s (wake word: '%s', known_ssrcs=%d)",
+            self.vc.channel.name, Config.BOT_NAME, len(self._ssrc_to_user),
+        )
 
     def stop(self) -> None:
         if not self._running:
@@ -297,14 +340,13 @@ class VoiceListener:
                 conn.remove_socket_listener(self._on_udp_packet)
             except Exception:
                 pass
-            if self._orig_hook is not None:
+            if not isinstance(self.vc, ListeningVoiceClient) and self._orig_hook is not None:
                 conn.hook = self._orig_hook
                 if getattr(conn, "ws", None) is not None:
                     conn.ws._hook = self._orig_hook
         with self._lock:
             self._buffers.clear()
             self._decoders.clear()
-            self._ssrc_to_user.clear()
 
     def _on_udp_packet(self, data: bytes) -> None:
         if not self._running:
@@ -321,12 +363,47 @@ class VoiceListener:
         if conn is None or not conn.secret_key or not conn.mode:
             return
 
+        # Ignore non-RTP / RTCP packets before logging
+        if len(data) < 16 or (data[0] >> 6) != 2 or (data[1] & 0x7F) != 0x78:
+            return
+
+        self._log_once(
+            "first_udp",
+            "VC UDP audio packet received (len=%d, mode=%s, hdr=%s)",
+            len(data), conn.mode, data[:16].hex(),
+        )
+
         parsed = decrypt_rtp_packet(data, bytes(conn.secret_key), conn.mode)
         if parsed is None:
+            self._log_once(
+                "rtp_fail",
+                "VC RTP decrypt failed (len=%d, mode=%s, hdr=%s)",
+                len(data), conn.mode, data[:16].hex(),
+            )
             return
+
         ssrc, opus_payload = parsed
         user_id = self._ssrc_to_user.get(ssrc)
-        if user_id is None or user_id == self.bot_user_id:
+        if user_id is None:
+            # Fallback if only 1 human is in VC and Discord didn't re-send OP 5
+            humans = [m.id for m in self.vc.channel.members if not m.bot]
+            if len(humans) == 1:
+                user_id = humans[0]
+                self._ssrc_to_user[ssrc] = user_id
+                self._log_once(
+                    "single_human_map",
+                    "VC inferred single-human SSRC mapping: ssrc=%s -> user_id=%s",
+                    ssrc, user_id,
+                )
+            else:
+                self._log_once(
+                    "unknown_ssrc",
+                    "VC packet from unmapped ssrc=%s (known=%s)",
+                    ssrc, list(self._ssrc_to_user.keys()),
+                )
+                return
+
+        if user_id == self.bot_user_id:
             return
 
         if opus_payload == _OPUS_SILENCE:
@@ -339,7 +416,12 @@ class VoiceListener:
             try:
                 import davey
                 opus_payload = dave_session.decrypt(user_id, davey.MediaType.audio, opus_payload)
-            except Exception:
+            except Exception as e:
+                self._log_once(
+                    "dave_fail",
+                    "VC DAVE decrypt error (user_id=%s, dave_v=%s, ready=%s, len=%d): %r",
+                    user_id, dave_ver, getattr(dave_session, "ready", None), len(opus_payload), e,
+                )
                 return
 
         if not opus_payload or opus_payload == _OPUS_SILENCE:
@@ -350,21 +432,29 @@ class VoiceListener:
             try:
                 decoder = discord.opus.Decoder()
                 self._decoders[ssrc] = decoder
-            except Exception:
+            except Exception as e:
+                self._log_once("opus_init_fail", "VC Opus decoder init failed: %r", e)
                 return
 
         try:
             pcm_bytes = decoder.decode(opus_payload, fec=False)
-        except Exception:
+        except Exception as e:
+            self._log_once(
+                "opus_fail",
+                "VC Opus decode error (len=%d, first4=%s): %r",
+                len(opus_payload), opus_payload[:4].hex(), e,
+            )
             return
 
         audio_16k = pcm48k_stereo_to_16k_mono(pcm_bytes)
         if audio_16k.size == 0:
             return
 
-        if not self._logged_first_audio:
-            self._logged_first_audio = True
-            logger.info("Receiving & decoding live VC audio cleanly (user_id=%s, dave_v=%s)", user_id, dave_ver)
+        self._log_once(
+            "first_audio",
+            "Receiving & decoding live VC audio cleanly (user_id=%s, dave_v=%s)",
+            user_id, dave_ver,
+        )
 
         with self._lock:
             buf = self._buffers.get(user_id)

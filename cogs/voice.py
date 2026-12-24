@@ -14,7 +14,7 @@ from discord.ext import commands
 
 from core import llm, rag
 from core.config import Config
-from core.voice_recv import VoiceListener, matches_wake_word, normalize_wake_word
+from core.voice_recv import ListeningVoiceClient, VoiceListener, matches_wake_word, normalize_wake_word
 
 logger = logging.getLogger(__name__)
 
@@ -222,8 +222,14 @@ class VoiceCog(commands.Cog):
                     await self._wait_for_dave_ready(vc)
                 self._start_listener_if_enabled(vc)
                 return vc
-            vc = await channel.connect(timeout=15.0, reconnect=True)
+            vc = await channel.connect(timeout=15.0, reconnect=True, cls=ListeningVoiceClient)
             await self._wait_for_dave_ready(vc)
+            # Send a brief Opus silence burst so Discord's voice server routes inbound UDP audio right away
+            try:
+                for _ in range(5):
+                    vc.send_audio_packet(b"\xf8\xff\xfe", encode=False)
+            except Exception:
+                pass
             self._start_listener_if_enabled(vc)
             return vc
         except Exception as e:
