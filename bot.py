@@ -10,7 +10,7 @@ import sys
 import discord
 from discord.ext import commands
 from core.config import Config
-from core import database
+from core import database, rag
 
 # ── Logging Setup ────────────────────────────────────────────────────────────
 
@@ -69,6 +69,10 @@ async def on_ready():
         logger.info("Synced %d slash command(s)", len(synced))
     except Exception as e:
         logger.error("Failed to sync slash commands: %s", e)
+
+    # Pre-warm RAG embedder & vector indices in the background so the first ping is fast
+    if Config.RAG_ENABLED:
+        asyncio.create_task(rag.warmup([g.id for g in bot.guilds]))
 
 
 async def main():

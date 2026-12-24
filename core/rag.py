@@ -36,14 +36,35 @@ _RE_COMMAND = re.compile(r"^[!?.$/\\][A-Za-z]{1,20}(?:\s|$)")
 
 
 def _get_embedder():
-    """Load the MiniLM embedding model once on CPU."""
+    """Load the MiniLM embedding model once on CPU (offline cache first to skip HF HTTP checks)."""
     global _embedder
     with _embedder_lock:
         if _embedder is not None:
             return _embedder
         from sentence_transformers import SentenceTransformer
-        _embedder = SentenceTransformer(_MODEL_NAME, device="cpu")
+        try:
+            _embedder = SentenceTransformer(_MODEL_NAME, device="cpu", local_files_only=True)
+        except Exception:
+            _embedder = SentenceTransformer(_MODEL_NAME, device="cpu")
         return _embedder
+
+
+def _warmup_sync(guild_ids: list[int]) -> None:
+    """Pre-load the MiniLM model and guild RAG indices into RAM at startup."""
+    _get_embedder()
+    for gid in guild_ids:
+        _load_index(gid)
+
+
+async def warmup(guild_ids: list[int]) -> None:
+    """Async startup warmup so the very first Discord mention has ~30ms RAG instead of ~7s."""
+    if not Config.RAG_ENABLED:
+        return
+    try:
+        await asyncio.to_thread(_warmup_sync, guild_ids)
+        logger.info("RAG embedder & indices pre-warmed for %d guild(s)", len(guild_ids))
+    except Exception as e:
+        logger.warning("RAG warmup failed: %s", e)
 
 
 def _index_paths(guild_id: int, index_dir: Path | None = None) -> tuple[Path, Path]:
@@ -266,11 +287,12 @@ def _retrieve_sync(
     top_indices = np.argpartition(scores, -k)[-k:]
     top_indices = top_indices[np.argsort(scores[top_indices])[::-1]]
 
-    return [
-        chunks[int(idx)]["text"]
-        for idx in top_indices
-        if float(scores[int(idx)]) >= min_score
-    ]
+    results: list[str] = []
+    for idx in top_indices:
+        if float(scores[int(idx)]) >= min_score:
+            txt = chunks[int(idx)]["text"]
+            results.append(txt if len(txt) <= 220 else txt[:217].rstrip() + "...")
+    return results
 
 
 async def update_index(guild_id: int, db_path: str | None = None) -> int:

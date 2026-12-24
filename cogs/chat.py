@@ -1,6 +1,7 @@
 from __future__ import annotations
 """Chat cog — handles @mentions, /ask, and /teams commands."""
 
+import asyncio
 import logging
 import random
 import discord
@@ -157,17 +158,27 @@ class ChatCog(commands.Cog):
         prompt_query: str,
         extra_user_line: str | None = None,
     ) -> str | None:
-        """Build recent channel context + optional lore RAG and query Ollama."""
-        recent_messages = []
-        if channel is not None and hasattr(channel, "history"):
+        """Build recent channel context + optional lore RAG in parallel and query the LLM."""
+        async def _fetch_history() -> list:
+            if channel is None or not hasattr(channel, "history"):
+                return []
             try:
                 limit = max(1, Config.LLM_CONTEXT_MESSAGES)
                 if extra_user_line:
                     limit = max(1, limit - 2)
-                recent_messages = [m async for m in channel.history(limit=limit)]
-                recent_messages.reverse()
+                msgs = [m async for m in channel.history(limit=limit)]
+                msgs.reverse()
+                return msgs
             except Exception as e:
                 logger.warning("Could not fetch channel history for LLM context: %s", e)
+                return []
+
+        async def _fetch_lore() -> list[str]:
+            if not Config.RAG_ENABLED or not prompt_query:
+                return []
+            return await rag.retrieve_lore(guild_id, prompt_query)
+
+        recent_messages, lore_snippets = await asyncio.gather(_fetch_history(), _fetch_lore())
 
         chat_messages = llm.format_discord_messages(
             recent_messages,
@@ -176,10 +187,6 @@ class ChatCog(commands.Cog):
         )
         if not chat_messages:
             return None
-
-        lore_snippets = []
-        if Config.RAG_ENABLED and prompt_query:
-            lore_snippets = await rag.retrieve_lore(guild_id, prompt_query)
 
         return await llm.generate_reply(chat_messages, lore_snippets=lore_snippets)
 

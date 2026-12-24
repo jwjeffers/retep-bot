@@ -10,6 +10,7 @@ timeout handling so callers can gracefully fall back to Markov if needed.
 
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from typing import Sequence
 
@@ -18,6 +19,14 @@ import aiohttp
 from core.config import Config
 
 logger = logging.getLogger(__name__)
+_http_session: aiohttp.ClientSession | None = None
+
+
+async def _get_session() -> aiohttp.ClientSession:
+    global _http_session
+    if _http_session is None or _http_session.closed:
+        _http_session = aiohttp.ClientSession()
+    return _http_session
 
 # Must match training/prepare_dataset.py and training/Modelfile
 SYSTEM_PROMPT = (
@@ -62,7 +71,7 @@ def format_discord_messages(
     bot_user_id: int | None = None,
     extra_user_line: str | None = None,
     burst_seconds: int = 90,
-    max_chars: int = 2000,
+    max_chars: int = 1200,
 ) -> list[dict[str, str]]:
     """
     Convert a chronological sequence of discord.Message objects into proper
@@ -311,17 +320,19 @@ async def generate_reply(
         }
 
     timeout = aiohttp.ClientTimeout(total=Config.LLM_TIMEOUT)
+    t0 = time.perf_counter()
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, json=payload) as resp:
-                if resp.status != 200:
-                    body = await resp.text()
-                    logger.warning("LLM backend returned HTTP %d: %s", resp.status, body[:200])
-                    return None
-                data = await resp.json()
+        session = await _get_session()
+        async with session.post(url, json=payload, timeout=timeout) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                logger.warning("LLM backend returned HTTP %d: %s", resp.status, body[:200])
+                return None
+            data = await resp.json()
     except Exception as e:
         logger.warning("LLM request failed (%s) — falling back to Markov", e)
         return None
+    elapsed = time.perf_counter() - t0
 
     hit_limit = False
     if Config.LLM_API_STYLE == "openai":
@@ -335,6 +346,7 @@ async def generate_reply(
     if not cleaned:
         logger.warning("Ollama returned empty reply — falling back to Markov")
         return None
+    logger.info("LLM replied in %.2fs (%d chars)", elapsed, len(cleaned))
     return cleaned
 
 
