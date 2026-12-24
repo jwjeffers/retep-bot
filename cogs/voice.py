@@ -169,7 +169,9 @@ class VoiceCog(commands.Cog):
             return
 
         now = time.monotonic()
-        if now - self._last_voice_reply.get(guild.id, 0.0) < 2.0:
+        cooldown = max(5, Config.VOICE_COOLDOWN_SECONDS)
+        if now - self._last_voice_reply.get(guild.id, 0.0) < cooldown:
+            logger.info("VC wake ignored (cooldown %.0fs remaining)", cooldown - (now - self._last_voice_reply.get(guild.id, 0.0)))
             return
 
         lock = self._reply_locks.setdefault(guild.id, asyncio.Lock())
@@ -177,6 +179,8 @@ class VoiceCog(commands.Cog):
             return
 
         async with lock:
+            if time.monotonic() - self._last_voice_reply.get(guild.id, 0.0) < cooldown:
+                return
             self._last_voice_reply[guild.id] = time.monotonic()
             # Snapshot multi-turn VC context
             turns = [dict(t) for t in self._vc_history.get(guild.id, [])]
@@ -186,7 +190,8 @@ class VoiceCog(commands.Cog):
                     lore = await rag.retrieve_lore(guild.id, normalized)
                 except Exception:
                     lore = []
-            reply = await llm.generate_reply(turns, lore_snippets=lore, max_tokens=90)
+            # Keep spoken VC replies short & punchy (~1-2 sentences, faster CPU generation)
+            reply = await llm.generate_reply(turns, lore_snippets=lore, max_tokens=55)
             if not reply:
                 return
             self._append_vc_turn(guild.id, "assistant", reply)
@@ -342,6 +347,7 @@ class VoiceCog(commands.Cog):
         humans = [m for m in vc.channel.members if not m.bot]
         if not humans:
             logger.info("Everyone left VC #%s — disconnecting Retep", vc.channel.name)
+            self._guild_listen[member.guild.id] = False
             self._stop_listener(member.guild.id)
             try:
                 await vc.disconnect()
@@ -378,8 +384,8 @@ class VoiceCog(commands.Cog):
         listen_status = "ON" if self.is_listen_enabled(guild_id) else "OFF"
         active_voice = self.get_voice(guild_id)
         await interaction.response.send_message(
-            f"**Retep VC TTS:** `{status}` • **Voice-Activated Listening:** `{listen_status}` • **Voice:** `{active_voice}`\n"
-            f"Say **\"Retep, ...\"** in VC (after `/join` or a ping) and I'll reply out loud!",
+            f"**Retep VC TTS:** `{status}` • **Chill VC Listening:** `{listen_status}` ({Config.VOICE_COOLDOWN_SECONDS}s cooldown) • **Voice:** `{active_voice}`\n"
+            f"Run `/join` (or `/listen true`) and say **\"Hey {Config.BOT_NAME}, ...\"** to chat in VC!",
             ephemeral=True,
         )
 
@@ -401,14 +407,14 @@ class VoiceCog(commands.Cog):
                 joined = await self._ensure_connected(interaction.user.voice.channel)
                 if joined:
                     await interaction.followup.send(
-                        f"Joined **{interaction.user.voice.channel.name}** and listening! Just say **\"{Config.BOT_NAME}, ...\"** out loud.",
+                        f"Joined **{interaction.user.voice.channel.name}** in Chill VC mode! Say **\"Hey {Config.BOT_NAME}, ...\"** or **\"Yo {Config.BOT_NAME}, ...\"** ({Config.VOICE_COOLDOWN_SECONDS}s cooldown).",
                         ephemeral=True,
                     )
                     return
                 await interaction.followup.send("Couldn't join your VC!", ephemeral=True)
                 return
             await interaction.response.send_message(
-                f"Voice-activated listening is **ON**! Say **\"{Config.BOT_NAME}, ...\"** whenever I'm in VC.",
+                f"Chill VC listening is **ON**! Say **\"Hey {Config.BOT_NAME}, ...\"** whenever I'm in VC ({Config.VOICE_COOLDOWN_SECONDS}s cooldown).",
                 ephemeral=True,
             )
         else:
@@ -418,17 +424,22 @@ class VoiceCog(commands.Cog):
                 ephemeral=True,
             )
 
-    @app_commands.command(name="join", description="Bring Retep into your current voice channel (and listen for 'Retep')")
+    @app_commands.command(name="join", description="Bring Retep into your VC in Chill VC mode (listens for 'Hey Retep')")
     async def join_command(self, interaction: discord.Interaction):
         member = interaction.user
         if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
             await interaction.response.send_message("Hop into a voice channel first!", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
+        # Opt-in Chill VC listening for this voice session
+        if interaction.guild_id is not None:
+            self._guild_listen[interaction.guild_id] = True
         vc = await self._ensure_connected(member.voice.channel)
         if vc:
-            listen_note = f' Say **"{Config.BOT_NAME}, ..."** to talk to me!' if self.is_listen_enabled(interaction.guild_id) else ""
-            await interaction.followup.send(f"Joined **{member.voice.channel.name}**!{listen_note}", ephemeral=True)
+            await interaction.followup.send(
+                f"Joined **{member.voice.channel.name}** in Chill VC mode! Say **\"Hey {Config.BOT_NAME}, ...\"** or **\"Yo {Config.BOT_NAME}, ...\"** to ask me something ({Config.VOICE_COOLDOWN_SECONDS}s cooldown).",
+                ephemeral=True,
+            )
         else:
             await interaction.followup.send(
                 "Couldn't join your voice channel — make sure I have **Connect** and **Speak** permissions!",
@@ -439,6 +450,7 @@ class VoiceCog(commands.Cog):
     async def leave_command(self, interaction: discord.Interaction):
         vc = interaction.guild.voice_client if interaction.guild else None
         if interaction.guild_id is not None:
+            self._guild_listen[interaction.guild_id] = False
             self._stop_listener(interaction.guild_id)
             self._vc_history.pop(interaction.guild_id, None)
         if vc and vc.is_connected():

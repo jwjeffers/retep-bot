@@ -35,9 +35,13 @@ _MAX_UTTERANCE_SECONDS = 12.0
 _SILENCE_COMMIT_SECONDS = 0.85
 _MIN_RMS = 0.008
 
-# Matches "Retep" and common Whisper phonetic near-misses when people say "Retep" quickly
+# Phonetic variants of "Retep" (used for normalization & explicit wake-phrase matching)
+_RETEP_TOKEN = r"(?:retep|re-?tep|re\s+tep|retap|re-?tap|re\s+tap|reetep|re-?tip|red\s*tap|read\s*tap|red\s*tip|read\s*tip|redeb|re-?tab|retype)"
+_RE_RETEP_ANY = re.compile(rf"\b{_RETEP_TOKEN}\b", re.IGNORECASE)
+# Chill VC wake phrase: must explicitly address Retep ("hey/yo/ok/okay/hi/ask Retep")
+# so talking ABOUT "the Retep control panel" or "Retep kill switch" never triggers him.
 _RE_WAKE_WORD = re.compile(
-    r"\b(?:retep|re-?tep|re\s+tep|retap|re-?tap|re\s+tap|reetep|re-?tip|red\s*tap|read\s*tap|red\s*tip|read\s*tip|redeb|re-?tab|retype)\b",
+    rf"\b(?:hey|yo|ok|okay|hi|oi|ask)\s*,?\s*{_RETEP_TOKEN}\b",
     re.IGNORECASE,
 )
 
@@ -77,20 +81,20 @@ def _get_whisper():
             model_size,
             device="cpu",
             compute_type="int8",
-            cpu_threads=4,
+            cpu_threads=2,
         )
         logger.info("faster-whisper '%s' ready!", model_size)
         return _whisper_model
 
 
 def matches_wake_word(text: str) -> bool:
-    """Return True if transcribed speech addresses Retep."""
+    """Return True only when spoken text explicitly addresses Retep ('Hey/Yo/Okay Retep')."""
     return bool(text and _RE_WAKE_WORD.search(text))
 
 
 def normalize_wake_word(text: str) -> str:
     """Replace phonetic near-misses ('retap', 're-tep', etc.) with 'Retep'."""
-    return _RE_WAKE_WORD.sub(Config.BOT_NAME, text).strip()
+    return _RE_RETEP_ANY.sub(Config.BOT_NAME, text).strip()
 
 
 def decrypt_rtp_packet(

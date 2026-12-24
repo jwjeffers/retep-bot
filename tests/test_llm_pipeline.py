@@ -230,10 +230,14 @@ def test_voice_recv_rtp_decryption_and_wake_word():
     import nacl.secret
     from core import voice_recv
 
-    # Wake-word detection & phonetic normalization
+    # Chill VC wake-word detection: requires explicit address ("Hey/Yo/Okay Retep")
     assert voice_recv.matches_wake_word("hey retep what should we play")
     assert voice_recv.matches_wake_word("yo re-tap are you awake")
+    assert voice_recv.matches_wake_word("okay retep settle this")
     assert not voice_recv.matches_wake_word("lets queue aram right now")
+    assert not voice_recv.matches_wake_word("I always knew you had a Retep control panel")
+    assert not voice_recv.matches_wake_word("No one needs to hit the Retep kill switch")
+    assert not voice_recv.matches_wake_word("Retep's like slow in the head")
     assert voice_recv.normalize_wake_word("hey retap who inted") == "hey Retep who inted"
 
     # Round-trip AEAD XChaCha20-Poly1305 rtpsize WITH 1-word RTP header extension

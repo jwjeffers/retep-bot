@@ -51,6 +51,7 @@ class Config:
     TTS_VOICE: str = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
     TTS_IDLE_TIMEOUT: int = int(os.getenv("TTS_IDLE_TIMEOUT", "300"))
     VOICE_LISTEN_ENABLED: bool = _env_bool("VOICE_LISTEN_ENABLED", False)
+    VOICE_COOLDOWN_SECONDS: int = int(os.getenv("VOICE_COOLDOWN_SECONDS", "20"))
     STT_MODEL: str = os.getenv("STT_MODEL", "tiny.en")
 
     @classmethod
