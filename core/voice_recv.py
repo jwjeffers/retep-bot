@@ -38,10 +38,12 @@ _MIN_RMS = 0.008
 # Phonetic variants of "Retep" (used for normalization & explicit wake-phrase matching)
 _RETEP_TOKEN = r"(?:retep|re-?tep|re\s+tep|retap|re-?tap|re\s+tap|reetep|re-?tip|red\s*tap|read\s*tap|red\s*tip|read\s*tip|redeb|re-?tab|retype)"
 _RE_RETEP_ANY = re.compile(rf"\b{_RETEP_TOKEN}\b", re.IGNORECASE)
-# Chill VC wake phrase: must explicitly address Retep ("hey/yo/ok/okay/hi/ask Retep")
-# so talking ABOUT "the Retep control panel" or "Retep kill switch" never triggers him.
+# Chill VC wake phrase:
+# 1) Explicit greeting + Retep anywhere ("hey/yo/ok/okay/hi/oi/ask Retep"), OR
+# 2) Starting the sentence directly addressing Retep ("Retep, ..." / "Retep what..."),
+#    while still ignoring possessive/3rd-person mentions like "Retep's slow" or "the Retep control panel".
 _RE_WAKE_WORD = re.compile(
-    rf"\b(?:hey|yo|ok|okay|hi|oi|ask)\s*,?\s*{_RETEP_TOKEN}\b",
+    rf"(?:\b(?:hey|yo|ok|okay|hi|oi|ask|ay|uh|um)\s*,?\s*{_RETEP_TOKEN}\b|^\s*{_RETEP_TOKEN}(?:\s*[,!?]|\s+(?!is\b|was\b|has\b|had\b|does\b|did\b|control\b|kill\b|bot\b)))",
     re.IGNORECASE,
 )
 
