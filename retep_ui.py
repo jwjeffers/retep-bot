@@ -24,7 +24,12 @@ ROOT_DIR = Path(__file__).resolve().parent
 PYTHON_EXE = ROOT_DIR / ".venv-train" / "Scripts" / "python.exe"
 BOT_SCRIPT = ROOT_DIR / "bot.py"
 LLAMA_SERVER_EXE = ROOT_DIR / "training" / "tools" / "llama_cpp" / "bin" / "llama-server.exe"
-GGUF_MODEL = ROOT_DIR / "training" / "outputs" / "retep-3b" / "retep-3b-q4_k_m.gguf"
+GGUF_3B = ROOT_DIR / "training" / "outputs" / "retep-3b" / "retep-3b-q4_k_m.gguf"
+GGUF_8B = ROOT_DIR / "training" / "outputs" / "retep-8b" / "retep-8b-q4_k_m.gguf"
+MODEL_OPTIONS: dict[str, Path] = {
+    "Retep 8B (Smart — 4.7 GB)": GGUF_8B,
+    "Retep 3B (Fast — 1.88 GB)": GGUF_3B,
+}
 ICON_FILE = ROOT_DIR / "retep.ico"
 UI_LOG_FILE = ROOT_DIR / "retep_ui.log"
 LLM_HEALTH_URL = "http://127.0.0.1:8080/health"
@@ -132,6 +137,8 @@ class RetepControlApp:
         self._llm_healthy = False
         self._closing = False
         self._log_queue: queue.Queue[str] = queue.Queue()
+        default_model = "Retep 8B (Smart — 4.7 GB)" if GGUF_8B.exists() else "Retep 3B (Fast — 1.88 GB)"
+        self._model_var = tk.StringVar(value=default_model)
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -184,11 +191,28 @@ class RetepControlApp:
 
         tk.Label(
             title_frame,
-            text="QLoRA 3B + Lore RAG + VC TTS  •  CPU-only (0% GPU VRAM — safe for gaming)",
+            text="QLoRA LLM + Lore RAG + VC TTS  •  CPU-only (0% GPU VRAM — safe for gaming)",
             font=("Segoe UI", 9),
             fg=FG_MUTED,
             bg=BG_MAIN,
         ).pack(anchor="w")
+
+        # Brain selector (auto-picks 8B once exported, or lets you swap 3B / 8B anytime)
+        model_frame = tk.Frame(header, bg=BG_MAIN)
+        model_frame.pack(side="right")
+        tk.Label(
+            model_frame, text="ACTIVE BRAIN",
+            font=("Segoe UI", 7, "bold"), fg=FG_MUTED, bg=BG_MAIN,
+        ).pack(anchor="e")
+        self.model_menu = tk.OptionMenu(
+            model_frame, self._model_var, *MODEL_OPTIONS.keys(), command=self._on_model_change
+        )
+        self.model_menu.configure(
+            bg=BG_CARD, fg=FG_TEXT, activebackground=ACCENT_BLUE, activeforeground="#ffffff",
+            highlightthickness=0, relief="flat", font=("Segoe UI", 9, "bold"), padx=8, pady=4,
+        )
+        self.model_menu["menu"].configure(bg=BG_CARD, fg=FG_TEXT, activebackground=ACCENT_BLUE, activeforeground="#ffffff")
+        self.model_menu.pack(anchor="e", pady=(2, 0))
 
         # Status cards bar
         status_bar = tk.Frame(self.root, bg=BG_MAIN, padx=18, pady=4)
@@ -335,7 +359,9 @@ class RetepControlApp:
 
         if llm_alive:
             if llm_healthy:
-                self.llm_status_lbl.configure(text="● Online (1.88 GB QLoRA)", fg=ACCENT_GREEN)
+                sel = self._model_var.get()
+                tag = "8B QLoRA" if "8B" in sel and GGUF_8B.exists() else "3B QLoRA"
+                self.llm_status_lbl.configure(text=f"● Online ({tag})", fg=ACCENT_GREEN)
             else:
                 self.llm_status_lbl.configure(text="● Loading model...", fg=ACCENT_YELLOW)
         else:
@@ -351,6 +377,24 @@ class RetepControlApp:
         self.restart_btn.configure(state="disabled" if self._busy else "normal")
 
         self.root.after(500, self._poll_status)
+
+    def _selected_gguf(self) -> Path:
+        chosen = MODEL_OPTIONS.get(self._model_var.get(), GGUF_3B)
+        if chosen.exists():
+            return chosen
+        if GGUF_3B.exists():
+            self._model_var.set("Retep 3B (Fast — 1.88 GB)")
+            return GGUF_3B
+        return chosen
+
+    def _on_model_change(self, selection: str) -> None:
+        path = MODEL_OPTIONS.get(selection, GGUF_3B)
+        if not path.exists():
+            self._append_log(f"[UI] {selection} isn't exported yet ({path.name}) — staying on 3B until ready.")
+            self._model_var.set("Retep 3B (Fast — 1.88 GB)")
+            return
+        self._append_log(f"[UI] Switched active brain to {selection} — restarting Retep...")
+        self.restart_retep()
 
     def open_dashboard(self) -> None:
         """Refresh live ML/DB stats and open Retep's interactive Brain Dashboard in the browser."""
@@ -376,14 +420,15 @@ class RetepControlApp:
         try:
             # 1. Start llama-server if not already running
             if not _is_llm_healthy():
-                if not LLAMA_SERVER_EXE.exists() or not GGUF_MODEL.exists():
-                    self._append_log("[UI] ERROR: llama-server.exe or retep-3b-q4_k_m.gguf missing!")
+                gguf_path = self._selected_gguf()
+                if not LLAMA_SERVER_EXE.exists() or not gguf_path.exists():
+                    self._append_log(f"[UI] ERROR: llama-server.exe or {gguf_path.name} missing!")
                 else:
-                    self._append_log("[UI] Starting Retep 3B QLoRA server (CPU-only, 0% GPU)...")
+                    self._append_log(f"[UI] Starting {gguf_path.name} (CPU-only, 0% GPU)...")
                     self.llm_proc = subprocess.Popen(
                         [
                             str(LLAMA_SERVER_EXE),
-                            "-m", str(GGUF_MODEL),
+                            "-m", str(gguf_path),
                             "--host", "127.0.0.1",
                             "--port", "8080",
                             "--ctx-size", "2048",

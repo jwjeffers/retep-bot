@@ -120,7 +120,7 @@ def main() -> None:
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
         quantization_config=bnb_config,
-        device_map="auto",
+        device_map={"": 0},
         dtype=compute_dtype,
         use_kernels=False,
     )
@@ -264,7 +264,7 @@ def main() -> None:
         stop_tokens = detect_stop_tokens(args.model)
         write_ollama_modelfile(
             args.output_dir / "Modelfile",
-            "retep-3b-q4_k_m.gguf",
+            f"{args.output_dir.name}-q4_k_m.gguf",
             stop_tokens,
             SYSTEM_PROMPT,
         )
