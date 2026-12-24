@@ -124,11 +124,29 @@ class VoiceCog(commands.Cog):
             if vc is not None and vc.is_connected():
                 if vc.channel != channel:
                     await vc.move_to(channel)
+                    await self._wait_for_dave_ready(vc)
                 return vc
-            return await channel.connect(timeout=15.0, reconnect=True)
+            vc = await channel.connect(timeout=15.0, reconnect=True)
+            await self._wait_for_dave_ready(vc)
+            return vc
         except Exception as e:
             logger.warning("Failed to join VC #%s: %s", channel.name, e)
             return None
+
+    async def _wait_for_dave_ready(self, vc: discord.VoiceClient, max_wait: float = 2.0) -> None:
+        """Wait briefly for Discord's DAVE E2EE voice handshake before playing the first syllable."""
+        conn = getattr(vc, "_connection", None)
+        if conn is None:
+            return
+        deadline = asyncio.get_running_loop().time() + max_wait
+        while asyncio.get_running_loop().time() < deadline:
+            if getattr(conn, "can_encrypt", False):
+                return
+            if getattr(conn, "dave_protocol_version", 0) == 0 and getattr(conn, "dave_session", None) is None:
+                # Non-DAVE call — brief settle so Discord registers our join
+                await asyncio.sleep(0.25)
+                return
+            await asyncio.sleep(0.05)
 
     async def _synthesize_to_temp(self, text: str, voice: str) -> str:
         import edge_tts
@@ -183,7 +201,13 @@ class VoiceCog(commands.Cog):
                     voice = self.get_voice(guild_id)
                     tmp_path = await self._synthesize_to_temp(speech, voice)
                     if vc.is_connected():
-                        logger.info("Speaking in VC #%s (%s): %s", channel.name, voice, speech[:80])
+                        conn = getattr(vc, "_connection", None)
+                        dave_v = getattr(conn, "dave_protocol_version", 0)
+                        can_enc = getattr(conn, "can_encrypt", False)
+                        logger.info(
+                            "Speaking in VC #%s (%s, dave_v=%s, enc=%s): %s",
+                            channel.name, voice, dave_v, can_enc, speech[:80],
+                        )
                         await self._play_file(vc, tmp_path)
                 except Exception as e:
                     logger.warning("VC TTS error in guild %s: %s", guild_id, e)
