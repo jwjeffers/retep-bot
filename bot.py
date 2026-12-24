@@ -36,6 +36,7 @@ intents = discord.Intents.default()
 intents.message_content = True  # Required for reading message content
 intents.messages = True
 intents.guilds = True
+intents.voice_states = True  # Required for VC TTS auto-join/leave
 
 bot = commands.Bot(
     command_prefix="!",  # Not really used (we use slash commands), but required
@@ -49,6 +50,7 @@ COGS = [
     "cogs.random_talk",
     "cogs.sync",
     "cogs.admin",
+    "cogs.voice",
 ]
 
 

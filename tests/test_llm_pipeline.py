@@ -208,3 +208,18 @@ def test_rag_extract_chunks_and_retrieve(tmp_path: Path):
     finally:
         rag._embedder = prev_embedder
         rag._cache.clear()
+
+
+def test_tts_cleaning_and_dashboard_generation(tmp_path: Path):
+    from cogs.voice import clean_for_tts
+    from core.dashboard import generate_dashboard
+
+    cleaned = clean_for_tts("**bro** <:kekw:12345> https://example.com [gif] :fire: wait 💀")
+    assert cleaned == "bro wait"
+    assert clean_for_tts("https://tenor.com/view/cat-123") == ""
+
+    out = generate_dashboard(tmp_path / "dash.html")
+    assert out.exists()
+    html = out.read_text(encoding="utf-8")
+    assert "Inside Retep" in html
+    assert "__METRICS_JSON__" not in html

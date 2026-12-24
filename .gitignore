@@ -11,6 +11,7 @@ training/redacted_terms.txt
 *.gguf
 *.safetensors
 rag_index/
+dashboard/*.html
 
 # Python
 __pycache__/

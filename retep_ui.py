@@ -114,8 +114,8 @@ class RetepControlApp:
     def __init__(self, root: tk.Tk, auto_start: bool = True):
         self.root = root
         self.root.title("Retep Bot Control")
-        self.root.geometry("760x500")
-        self.root.minsize(640, 420)
+        self.root.geometry("820x520")
+        self.root.minsize(740, 440)
         self.root.configure(bg=BG_MAIN)
 
         self._icon = _make_taskbar_icon(self.root)
@@ -184,7 +184,7 @@ class RetepControlApp:
 
         tk.Label(
             title_frame,
-            text="QLoRA 3B + Lore RAG  •  CPU-only (0% GPU VRAM — safe for gaming)",
+            text="QLoRA 3B + Lore RAG + VC TTS  •  CPU-only (0% GPU VRAM — safe for gaming)",
             font=("Segoe UI", 9),
             fg=FG_MUTED,
             bg=BG_MAIN,
@@ -233,8 +233,11 @@ class RetepControlApp:
         self.restart_btn = self._make_btn(btn_bar, "↻  Restart", ACCENT_BLUE, self.restart_retep)
         self.restart_btn.pack(side="left", padx=(0, 8))
 
-        self.chat_btn = self._make_btn(btn_bar, "🌐 Local Chat", BTN_NEUTRAL, lambda: webbrowser.open(LLM_CHAT_URL))
+        self.chat_btn = self._make_btn(btn_bar, "Local Chat", BTN_NEUTRAL, lambda: webbrowser.open(LLM_CHAT_URL))
         self.chat_btn.pack(side="left", padx=(0, 8))
+
+        self.dash_btn = self._make_btn(btn_bar, "Brain Dashboard", ACCENT_BLUE, self.open_dashboard)
+        self.dash_btn.pack(side="left", padx=(0, 8))
 
         self.clear_btn = self._make_btn(btn_bar, "Clear Logs", BTN_NEUTRAL, self._clear_logs)
         self.clear_btn.pack(side="right")
@@ -348,6 +351,20 @@ class RetepControlApp:
         self.restart_btn.configure(state="disabled" if self._busy else "normal")
 
         self.root.after(500, self._poll_status)
+
+    def open_dashboard(self) -> None:
+        """Refresh live ML/DB stats and open Retep's interactive Brain Dashboard in the browser."""
+        def _worker() -> None:
+            try:
+                from core.dashboard import generate_dashboard
+                self._append_log("[UI] Generating fresh Brain Dashboard...")
+                path = generate_dashboard()
+                webbrowser.open(path.as_uri())
+                self._append_log(f"[UI] Opened Brain Dashboard: {path.name}")
+            except Exception as e:
+                self._append_log(f"[UI] Failed to open Brain Dashboard: {e}")
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def start_retep(self) -> None:
         if self._busy:

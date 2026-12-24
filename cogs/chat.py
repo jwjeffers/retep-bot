@@ -90,6 +90,7 @@ class ChatCog(commands.Cog):
             return
 
         await message.reply(response[:2000], mention_author=False)
+        self._maybe_speak_in_vc(message.author, response)
 
     @app_commands.command(name="ask", description="Ask Retep a question")
     @app_commands.describe(question="What do you want to ask Retep?")
@@ -133,10 +134,21 @@ class ChatCog(commands.Cog):
         if raw_response:
             base_msg = f"**{interaction.user.display_name} asked:** {shown_question}\n\n{raw_response}"[:2000]
             await interaction.followup.send(base_msg)
+            self._maybe_speak_in_vc(interaction.user, raw_response)
         else:
             await interaction.followup.send(
                 f"**{interaction.user.display_name} asked:** {shown_question}\n\nneed to /sync first so i have something to work with"[:2000]
             )
+
+    def _maybe_speak_in_vc(self, user: discord.abc.User, text: str) -> None:
+        """If the caller is in a voice channel and VoiceCog is loaded, speak Retep's reply."""
+        voice_state = getattr(user, "voice", None)
+        voice_channel = getattr(voice_state, "channel", None)
+        if not isinstance(voice_channel, discord.VoiceChannel):
+            return
+        voice_cog = self.bot.get_cog("VoiceCog")
+        if voice_cog is not None:
+            voice_cog.enqueue_reply(voice_channel, text)
 
     async def _generate_llm_reply(
         self,

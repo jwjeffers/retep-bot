@@ -46,6 +46,11 @@ class Config:
     RAG_TOP_K: int = int(os.getenv("RAG_TOP_K", "3"))
     RAG_MIN_SCORE: float = float(os.getenv("RAG_MIN_SCORE", "0.42"))
 
+    # Voice Channel Text-to-Speech (edge-tts)
+    TTS_ENABLED: bool = _env_bool("TTS_ENABLED", False)
+    TTS_VOICE: str = os.getenv("TTS_VOICE", "en-US-AndrewNeural")
+    TTS_IDLE_TIMEOUT: int = int(os.getenv("TTS_IDLE_TIMEOUT", "300"))
+
     @classmethod
     def validate(cls) -> list[str]:
         """Return a list of missing required config keys."""
