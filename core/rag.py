@@ -3,8 +3,7 @@ from __future__ import annotations
 Lightweight midnight-synced RAG memory for Retep.
 
 Chunks historical Discord conversations from retep.db into compact 3–6 turn
-lore snippets, embeds them with sentence-transformers/all-MiniLM-L6-v2
-(sharing the model already loaded by core/score.py so RAM isn't duplicated!),
+lore snippets, embeds them with sentence-transformers/all-MiniLM-L6-v2,
 and stores float16 normalized vectors on disk for <5ms cosine retrieval.
 """
 
@@ -37,19 +36,11 @@ _RE_COMMAND = re.compile(r"^[!?.$/\\][A-Za-z]{1,20}(?:\s|$)")
 
 
 def _get_embedder():
-    """Reuse the MiniLM model from core.score if loaded, otherwise load once."""
+    """Load the MiniLM embedding model once on CPU."""
     global _embedder
     with _embedder_lock:
         if _embedder is not None:
             return _embedder
-        try:
-            from core import score as score_mod
-            if getattr(score_mod, "_scorer", None) is not None:
-                _embedder = score_mod._scorer.get_model()
-                return _embedder
-        except Exception:
-            pass
-
         from sentence_transformers import SentenceTransformer
         _embedder = SentenceTransformer(_MODEL_NAME, device="cpu")
         return _embedder

@@ -1,7 +1,6 @@
 from __future__ import annotations
 """Chat cog — handles @mentions, /ask, and /teams commands."""
 
-import asyncio
 import logging
 import random
 import discord
@@ -10,7 +9,6 @@ from discord import app_commands
 from core import database, llm, rag
 from core.config import Config
 from core.markov import get_chain
-from core.score import score
 
 logger = logging.getLogger(__name__)
 
@@ -91,20 +89,7 @@ class ChatCog(commands.Cog):
             logger.warning("Empty response for mention in #%s", message.channel.name)
             return
 
-        # Send reply IMMEDIATELY so Discord feels instant, then score & edit in the background
-        sent_msg = await message.reply(response, mention_author=False)
-        if clean_content:
-            asyncio.create_task(
-                self._score_and_append(
-                    sent_msg=sent_msg,
-                    base_text=response,
-                    guild_id=message.guild.id,
-                    channel_id=message.channel.id,
-                    user=message.author,
-                    question=clean_content,
-                    raw_response=response,
-                )
-            )
+        await message.reply(response[:2000], mention_author=False)
 
     @app_commands.command(name="ask", description="Ask Retep a question")
     @app_commands.describe(question="What do you want to ask Retep?")
@@ -125,7 +110,6 @@ class ChatCog(commands.Cog):
         await interaction.response.defer()
 
         # Try QLoRA LLM via Ollama first; fall back to Markov chain if disabled/offline
-        messageScore = None
         raw_response = ""
         if Config.LLM_ENABLED:
             llm_reply = await self._generate_llm_reply(
@@ -147,19 +131,8 @@ class ChatCog(commands.Cog):
 
         shown_question = question if len(question) <= 500 else question[:500] + "…"
         if raw_response:
-            base_msg = f"**{interaction.user.display_name} asked:** {shown_question}\n\n{raw_response}"[:1950]
-            sent_msg = await interaction.followup.send(base_msg, wait=True)
-            asyncio.create_task(
-                self._score_and_append(
-                    sent_msg=sent_msg,
-                    base_text=base_msg,
-                    guild_id=interaction.guild_id,
-                    channel_id=interaction.channel_id,
-                    user=interaction.user,
-                    question=question,
-                    raw_response=raw_response,
-                )
-            )
+            base_msg = f"**{interaction.user.display_name} asked:** {shown_question}\n\n{raw_response}"[:2000]
+            await interaction.followup.send(base_msg)
         else:
             await interaction.followup.send(
                 f"**{interaction.user.display_name} asked:** {shown_question}\n\nneed to /sync first so i have something to work with"[:2000]
@@ -197,59 +170,6 @@ class ChatCog(commands.Cog):
             lore_snippets = await rag.retrieve_lore(guild_id, prompt_query)
 
         return await llm.generate_reply(chat_messages, lore_snippets=lore_snippets)
-
-    async def _score_and_append(
-        self,
-        sent_msg: discord.Message,
-        base_text: str,
-        guild_id: int,
-        channel_id: int,
-        user: discord.abc.User,
-        question: str,
-        raw_response: str,
-    ) -> None:
-        """Compute relevance score in the background, edit it onto the reply, and update leaderboard."""
-        message_score = await self._safe_score(question, raw_response)
-        if message_score is None:
-            return
-        try:
-            updated = f"{base_text}\n\nmessage score: {message_score}"[:2000]
-            await sent_msg.edit(content=updated)
-        except Exception:
-            logger.exception("Failed to edit message with score")
-        await self._record_score(
-            guild_id, channel_id, user, question, raw_response, message_score,
-        )
-
-    async def _safe_score(self, question: str, response: str) -> float | None:
-        """Score in a worker thread so the models don't block the event loop.
-        Returns None if scoring fails, so Retep still replies without a score."""
-        try:
-            return await asyncio.to_thread(score, question, response)
-        except Exception:
-            logger.exception("Failed to score response")
-            return None
-
-    async def _record_score(
-        self,
-        guild_id: int,
-        channel_id: int,
-        user: discord.abc.User,
-        question: str,
-        response: str,
-        message_score: float,
-    ) -> None:
-        """Save a query's score and update the leaderboard. Never raises."""
-        try:
-            await database.record_score(
-                guild_id, channel_id, user.id, user.display_name,
-                question, response, message_score,
-            )
-            leaderboard = self.bot.get_cog("LeaderboardCog")
-            if leaderboard:
-                await leaderboard.on_new_score(guild_id, user.id, message_score)
-        except Exception:
-            logger.exception("Failed to record score for %s", user)
 
     # ── /teams — League of Legends custom game team maker ────────────────
 
