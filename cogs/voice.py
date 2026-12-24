@@ -337,17 +337,17 @@ class VoiceCog(commands.Cog):
                 try:
                     channel, speech = await asyncio.wait_for(q.get(), timeout=idle_timeout)
                 except asyncio.TimeoutError:
-                    # If actively voice-listening with humans still in VC, stay connected!
+                    # Stay in VC as long as ANY human is still in the call
                     guild = self.bot.get_guild(guild_id)
                     vc = guild.voice_client if guild else None
-                    if vc and vc.is_connected() and self.is_listen_enabled(guild_id):
+                    if vc and vc.is_connected():
                         humans = [m for m in vc.channel.members if not m.bot]
                         if humans:
                             continue
-                    if vc and vc.is_connected() and not vc.is_playing():
-                        logger.info("Leaving VC #%s after %ds idle", vc.channel.name, idle_timeout)
-                        self._stop_listener(guild_id)
-                        await vc.disconnect()
+                        if not vc.is_playing():
+                            logger.info("Leaving empty VC #%s", vc.channel.name)
+                            self._stop_listener(guild_id)
+                            await vc.disconnect()
                     return
 
                 tmp_path: str | None = None
@@ -385,12 +385,19 @@ class VoiceCog(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
-        """Auto-leave the voice channel if everyone else leaves."""
+        """Auto-leave the voice channel only when absolutely no humans remain."""
         vc = member.guild.voice_client
         if vc is None or not vc.is_connected():
             return
         humans = [m for m in vc.channel.members if not m.bot]
-        if not humans:
+        if humans:
+            return
+        # Brief 5s grace period in case someone is dragging Retep or reconnecting
+        await asyncio.sleep(5.0)
+        vc = member.guild.voice_client
+        if vc is None or not vc.is_connected():
+            return
+        if not [m for m in vc.channel.members if not m.bot]:
             logger.info("Everyone left VC #%s — disconnecting Retep", vc.channel.name)
             self._stop_listener(member.guild.id)
             try:
