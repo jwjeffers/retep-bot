@@ -264,3 +264,12 @@ def test_voice_recv_rtp_decryption_and_wake_word():
 
     res = voice_recv.decrypt_rtp_packet(packet, key, "aead_xchacha20_poly1305_rtpsize")
     assert res == (ssrc, fake_opus)
+
+
+def test_gif_slug_extraction_and_cleaning():
+    from core import gifs
+
+    url = gifs.extract_gif_url("lmao https://tenor.com/view/spongebob-my-eyes-fire-gif-4625130.")
+    assert url == "https://tenor.com/view/spongebob-my-eyes-fire-gif-4625130"
+    assert gifs.slug_to_description(url) == "spongebob my eyes fire"
+    assert gifs.extract_gif_url("just normal text") is None

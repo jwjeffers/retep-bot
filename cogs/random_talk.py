@@ -6,7 +6,7 @@ import random
 from datetime import datetime, timedelta, timezone
 import discord
 from discord.ext import commands, tasks
-from core import database, llm, rag
+from core import database, gifs, llm, rag
 from core.config import Config
 from core.markov import get_chain
 from core.scheduler import DailySchedule
@@ -169,13 +169,30 @@ class RandomTalkCog(commands.Cog):
         if not await database.is_chat_channel(message.channel.id):
             return
 
-        # ~0.5% chance (1/200) to post a random GIF from chat history
-        if random.random() < 0.005:
-            gif_url = await database.get_random_gif(message.guild.id)
-            if gif_url:
+        # ~2.5% chance to check for a context-relevant reaction GIF from server history.
+        # Only posts when a GIF actually matches what's being talked about (min_score=0.40),
+        # so effective frequency stays low (~0.5-1%) without ever dropping random unrelated GIFs!
+        if random.random() < 0.025 and message.content and len(message.content.strip()) >= 4:
+            # Grab the last 2 messages in channel for richer matching context
+            ctx_lines = []
+            try:
+                recent = [m async for m in message.channel.history(limit=3)]
+                recent.reverse()
+                for m in recent:
+                    if not m.author.bot and m.content:
+                        ctx_lines.append(m.content)
+            except Exception:
+                ctx_lines = [message.content]
+            query_text = " ".join(ctx_lines[-2:]) if ctx_lines else message.content
+            hit = await gifs.find_relevant_gif(message.guild.id, query_text, min_score=0.40)
+            if hit:
+                gif_url, gif_score, gif_slug = hit
                 try:
                     await message.channel.send(gif_url)
-                    logger.info("Sent random GIF in #%s: %s", message.channel.name, gif_url[:80])
+                    logger.info(
+                        "Sent relevant GIF in #%s (score=%.2f, '%s'): %s",
+                        message.channel.name, gif_score, gif_slug[:40], gif_url[:80],
+                    )
                 except (discord.HTTPException, discord.Forbidden):
                     pass
                 return

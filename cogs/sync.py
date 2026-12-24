@@ -6,7 +6,7 @@ from datetime import time
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
-from core import database, rag
+from core import database, gifs, rag
 from core.config import Config
 
 logger = logging.getLogger(__name__)
@@ -100,15 +100,16 @@ class SyncCog(commands.Cog):
             from core.markov import get_chain
             chain = await get_chain(guild.id, force_rebuild=True)
 
-            # Incrementally update RAG lore index if enabled
+            # Incrementally update RAG lore index & semantic GIF index
             rag_added = await rag.update_index(guild.id) if Config.RAG_ENABLED else 0
+            gif_count = await gifs.rebuild_index(guild.id)
 
             total_stored = await database.get_message_count(guild.id)
             logger.info(
                 "Midnight sync complete for %s: %d new messages, %d total, "
-                "Markov: %d messages / %d states, RAG: +%d lore chunks",
+                "Markov: %d messages / %d states, RAG: +%d lore chunks, GIFs: %d indexed",
                 guild.name, total, total_stored,
-                chain.message_count, len(chain.chain), rag_added,
+                chain.message_count, len(chain.chain), rag_added, gif_count,
             )
 
             self._syncing = False
