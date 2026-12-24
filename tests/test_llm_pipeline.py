@@ -99,6 +99,43 @@ def test_format_discord_history_merges_bursts_and_strips_score():
     assert "Retep: no im busy" in formatted
     assert "Yogomogo: liar" in formatted
 
+    # Proper multi-turn roles: human turns as "user", Retep replies as "assistant" (no speaker prefix)
+    turns = llm.format_discord_messages(msgs, bot_user_id=500)
+    assert turns == [
+        {"role": "user", "content": "Frostbyte: yo\nqueue up"},
+        {"role": "assistant", "content": "no im busy"},
+        {"role": "user", "content": "Yogomogo: liar"},
+    ]
+
+    # Leading/trailing assistant turns are trimmed and /ask headers are split cleanly
+    edge_msgs = [
+        _msg(500, "Retep", "old stale bot msg", 0, is_bot=True),
+        _msg(500, "Retep", "**Yogomogo asked:** who inted\n\ndefinitely frostbyte\n\nmessage score: 78.10", 10, is_bot=True),
+        _msg(1, "Frostbyte", "<@500> cap", 20),
+        _msg(500, "Retep", "stay mad", 30, is_bot=True),
+    ]
+    edge_turns = llm.format_discord_messages(edge_msgs, bot_user_id=500)
+    assert edge_turns == [
+        {"role": "user", "content": "Yogomogo: who inted"},
+        {"role": "assistant", "content": "definitely frostbyte"},
+        {"role": "user", "content": "Frostbyte: cap"},
+    ]
+
+    # extra_user_line preserves the preceding assistant turn
+    ask_turns = llm.format_discord_messages(
+        edge_msgs, bot_user_id=500, extra_user_line="Sapientor: ratio"
+    )
+    assert ask_turns[-2] == {"role": "assistant", "content": "stay mad"}
+    assert ask_turns[-1] == {"role": "user", "content": "Sapientor: ratio"}
+
+    # build_chat_messages keeps system prompt static and injects RAG lore into the final user turn
+    payload_msgs = llm.build_chat_messages(turns, lore_snippets=["(2024-07-12) Frostbyte: diff"])
+    assert payload_msgs[0] == {"role": "system", "content": llm.SYSTEM_PROMPT}
+    assert payload_msgs[1] == {"role": "user", "content": "Frostbyte: yo\nqueue up"}
+    assert payload_msgs[2] == {"role": "assistant", "content": "no im busy"}
+    assert "Past server moments" in payload_msgs[3]["content"]
+    assert payload_msgs[3]["content"].endswith("Yogomogo: liar")
+
 
 def test_llm_helpers_and_disabled_fallback():
     assert llm._clean_generated_reply('"Retep: skill issue"') == "skill issue"

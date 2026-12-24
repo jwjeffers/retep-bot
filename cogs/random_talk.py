@@ -115,13 +115,14 @@ class RandomTalkCog(commands.Cog):
                     try:
                         recent = [m async for m in channel.history(limit=8)]
                         recent.reverse()
-                        ctx = llm.format_discord_history(
+                        chat_messages = llm.format_discord_messages(
                             recent,
                             bot_user_id=self.bot.user.id if self.bot.user else None,
                         )
-                        if ctx:
-                            lore = await rag.retrieve_lore(channel.guild.id, ctx[-300:]) if Config.RAG_ENABLED else []
-                            llm_reply = await llm.generate_reply(ctx, lore_snippets=lore)
+                        if chat_messages:
+                            query_text = chat_messages[-1]["content"][-300:]
+                            lore = await rag.retrieve_lore(channel.guild.id, query_text) if Config.RAG_ENABLED else []
+                            llm_reply = await llm.generate_reply(chat_messages, lore_snippets=lore)
                             if llm_reply:
                                 message_text = llm_reply
                     except Exception as e:

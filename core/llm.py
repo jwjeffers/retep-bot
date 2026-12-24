@@ -34,6 +34,7 @@ _RE_IMAGE_URL = re.compile(
 )
 _RE_URL = re.compile(r"https?://\S+", re.IGNORECASE)
 _RE_SPEAKER_PREFIX = re.compile(r"^(?:retep|assistant)\s*:\s*", re.IGNORECASE)
+_RE_ASK_HEADER = re.compile(r"^\*\*(.+?)\s+asked:\*\*\s*(.+?)\n\n([\s\S]+)$")
 
 
 def _clean_live_text(text: str, bot_user_id: int | None = None) -> str:
@@ -56,18 +57,26 @@ def _clean_live_text(text: str, bot_user_id: int | None = None) -> str:
     return cleaned.strip()
 
 
-def format_discord_history(
+def format_discord_messages(
     messages: Sequence[object],
     bot_user_id: int | None = None,
+    extra_user_line: str | None = None,
     burst_seconds: int = 90,
     max_chars: int = 2000,
-) -> str:
+) -> list[dict[str, str]]:
     """
-    Convert a chronological sequence of discord.Message objects into the exact
-    multi-turn 'AuthorName: text' context string used during LoRA fine-tuning.
-    Merges rapid consecutive bursts by the same author within burst_seconds.
+    Convert a chronological sequence of discord.Message objects into proper
+    alternating multi-turn chat messages:
+      - Human messages -> {"role": "user", "content": "Author: text\n..."}
+      - Retep's own recent replies -> {"role": "assistant", "content": "text"}
+      - Other bots -> skipped
+
+    Merges rapid consecutive bursts by the same author within burst_seconds,
+    splits Retep's /ask outputs back into (user question, assistant answer),
+    and guarantees the returned list starts and ends on a "user" turn.
     """
-    turns: list[tuple[int, str, str, datetime | None]] = []
+    # Each raw entry: (role, author_id, author_name, text, created_at)
+    entries: list[tuple[str, int, str, str, datetime | None]] = []
 
     for msg in messages:
         author = getattr(msg, "author", None)
@@ -75,8 +84,8 @@ def format_discord_history(
             continue
         author_id = getattr(author, "id", 0)
         is_bot = getattr(author, "bot", False)
-        # Keep Retep's own recent replies in context (as "Retep"), skip other bots
-        if is_bot and author_id != bot_user_id:
+        is_self = bot_user_id is not None and author_id == bot_user_id
+        if is_bot and not is_self:
             continue
 
         raw_text = getattr(msg, "clean_content", None) or getattr(msg, "content", "")
@@ -84,24 +93,96 @@ def format_discord_history(
         if not cleaned:
             continue
 
-        author_name = Config.BOT_NAME if author_id == bot_user_id else getattr(author, "display_name", "Friend")
         created_at = getattr(msg, "created_at", None)
         if created_at is not None and created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
 
-        if turns and turns[-1][0] == author_id:
-            prev_ts = turns[-1][3]
+        if is_self:
+            # Unpack /ask replies ("**User asked:** question\n\nanswer") into user + assistant turns
+            ask_match = _RE_ASK_HEADER.match(cleaned)
+            if ask_match:
+                asker = ask_match.group(1).strip()
+                question = ask_match.group(2).strip()
+                answer = ask_match.group(3).strip()
+                if question:
+                    entries.append(("user", -1, asker, question, created_at))
+                if answer:
+                    entries.append(("assistant", author_id, Config.BOT_NAME, answer, created_at))
+                continue
+
+            # Merge consecutive Retep messages into one assistant turn
+            if entries and entries[-1][0] == "assistant":
+                prev_text = entries[-1][3]
+                if len(prev_text) + len(cleaned) + 1 <= 550:
+                    entries[-1] = ("assistant", author_id, Config.BOT_NAME, f"{prev_text}\n{cleaned}", created_at)
+                    continue
+            entries.append(("assistant", author_id, Config.BOT_NAME, cleaned, created_at))
+            continue
+
+        author_name = getattr(author, "display_name", "Friend")
+        if entries and entries[-1][0] == "user" and entries[-1][1] == author_id:
+            prev_ts = entries[-1][4]
             if prev_ts is not None and created_at is not None:
                 delta = (created_at - prev_ts).total_seconds()
-                if 0 <= delta <= burst_seconds and len(turns[-1][2]) + len(cleaned) + 1 <= 550:
-                    turns[-1] = (author_id, author_name, f"{turns[-1][2]}\n{cleaned}", created_at)
+                if 0 <= delta <= burst_seconds and len(entries[-1][3]) + len(cleaned) + 1 <= 550:
+                    entries[-1] = ("user", author_id, author_name, f"{entries[-1][3]}\n{cleaned}", created_at)
                     continue
 
-        turns.append((author_id, author_name, cleaned, created_at))
+        entries.append(("user", author_id, author_name, cleaned, created_at))
 
-    lines = [f"{name}: {text}" for _, name, text, _ in turns]
-    while len(lines) > 1 and sum(len(x) for x in lines) > max_chars:
-        lines.pop(0)
+    # Collapse consecutive same-role entries into clean alternating user / assistant messages
+    chat_messages: list[dict[str, str]] = []
+    for role, _, author_name, text, _ in entries:
+        content = text if role == "assistant" else f"{author_name}: {text}"
+        if chat_messages and chat_messages[-1]["role"] == role:
+            chat_messages[-1]["content"] = f"{chat_messages[-1]['content']}\n{content}"
+        else:
+            chat_messages.append({"role": role, "content": content})
+
+    if extra_user_line and extra_user_line.strip():
+        extra = extra_user_line.strip()
+        if chat_messages and chat_messages[-1]["role"] == "user":
+            chat_messages[-1]["content"] = f"{chat_messages[-1]['content']}\n{extra}"
+        else:
+            chat_messages.append({"role": "user", "content": extra})
+
+    # Ensure conversation starts and ends on a "user" turn for Llama chat templates
+    while chat_messages and chat_messages[0]["role"] != "user":
+        chat_messages.pop(0)
+    while chat_messages and chat_messages[-1]["role"] != "user":
+        chat_messages.pop()
+
+    # Enforce character budget from oldest turns while keeping at least the final user turn
+    while len(chat_messages) > 1 and sum(len(m["content"]) for m in chat_messages) > max_chars:
+        chat_messages.pop(0)
+        while len(chat_messages) > 1 and chat_messages[0]["role"] != "user":
+            chat_messages.pop(0)
+
+    return chat_messages
+
+
+def format_discord_history(
+    messages: Sequence[object],
+    bot_user_id: int | None = None,
+    burst_seconds: int = 90,
+    max_chars: int = 2000,
+) -> str:
+    """
+    Convert a chronological sequence of discord.Message objects into a flat
+    'AuthorName: text' string (retained for compatibility and RAG query extraction).
+    """
+    chat_messages = format_discord_messages(
+        messages,
+        bot_user_id=bot_user_id,
+        burst_seconds=burst_seconds,
+        max_chars=max_chars,
+    )
+    lines: list[str] = []
+    for msg in chat_messages:
+        if msg["role"] == "assistant":
+            lines.append(f"{Config.BOT_NAME}: {msg['content']}")
+        else:
+            lines.append(msg["content"])
     return "\n".join(lines)
 
 
@@ -153,32 +234,60 @@ def _clean_generated_reply(reply: str, hit_token_limit: bool = False) -> str:
     return text[:1500]
 
 
+def build_chat_messages(
+    context: str | Sequence[dict[str, str]],
+    lore_snippets: Sequence[str] | None = None,
+) -> list[dict[str, str]]:
+    """
+    Build the full messages array [system, user, assistant, ..., user] with
+    SYSTEM_PROMPT kept 100% static for KV prefix caching and optional RAG lore
+    attached to the final user turn.
+    """
+    if isinstance(context, str):
+        if not context.strip():
+            return []
+        turns = [{"role": "user", "content": context}]
+    else:
+        turns = [
+            {"role": m["role"], "content": m["content"]}
+            for m in context
+            if m.get("content") and m["content"].strip()
+        ]
+        while turns and turns[0]["role"] != "user":
+            turns.pop(0)
+        while turns and turns[-1]["role"] != "user":
+            turns.pop()
+        if not turns:
+            return []
+
+    turns[-1]["content"] = build_user_prompt(turns[-1]["content"], lore_snippets)
+    return [{"role": "system", "content": SYSTEM_PROMPT}, *turns]
+
+
 async def generate_reply(
-    context_text: str,
+    context_text: str | Sequence[dict[str, str]],
     lore_snippets: Sequence[str] | None = None,
     max_tokens: int = 110,
     temperature: float = 0.85,
 ) -> str | None:
     """
     Generate a response from the local Ollama or llama-server backend.
+    Accepts either a plain context string or a multi-turn list of {role, content}
+    messages from format_discord_messages().
     Returns None if LLM_ENABLED is False, backend is unreachable, or generation fails,
     so callers can fall back cleanly to Markov.
     """
     if not Config.LLM_ENABLED:
         return None
-    if not context_text or not context_text.strip():
+    messages_payload = build_chat_messages(context_text, lore_snippets)
+    if not messages_payload:
         return None
-
-    user_content = build_user_prompt(context_text, lore_snippets)
 
     if Config.LLM_API_STYLE == "openai":
         url = f"{Config.OLLAMA_URL}/v1/chat/completions"
         payload = {
             "model": Config.OLLAMA_MODEL,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
-            ],
+            "messages": messages_payload,
             "temperature": temperature,
             "top_p": 0.9,
             "min_p": 0.05,
@@ -191,10 +300,7 @@ async def generate_reply(
             "model": Config.OLLAMA_MODEL,
             "stream": False,
             "keep_alive": "30m",
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
-            ],
+            "messages": messages_payload,
             "options": {
                 "temperature": temperature,
                 "top_p": 0.9,

@@ -184,20 +184,19 @@ class ChatCog(commands.Cog):
             except Exception as e:
                 logger.warning("Could not fetch channel history for LLM context: %s", e)
 
-        context_text = llm.format_discord_history(
+        chat_messages = llm.format_discord_messages(
             recent_messages,
             bot_user_id=self.bot.user.id if self.bot.user else None,
+            extra_user_line=extra_user_line,
         )
-        if extra_user_line:
-            context_text = f"{context_text}\n{extra_user_line}".strip()
-        if not context_text:
+        if not chat_messages:
             return None
 
         lore_snippets = []
         if Config.RAG_ENABLED and prompt_query:
             lore_snippets = await rag.retrieve_lore(guild_id, prompt_query)
 
-        return await llm.generate_reply(context_text, lore_snippets=lore_snippets)
+        return await llm.generate_reply(chat_messages, lore_snippets=lore_snippets)
 
     async def _score_and_append(
         self,
