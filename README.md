@@ -41,8 +41,6 @@ Retep is a Discord bot that absorbs the personality, slang, and chat mannerisms 
 | `/chatlist add\|remove\|show` | Manage which channels Retep can speak in (admin only) |
 | `/sync` | Manually trigger chat history sync and Markov chain rebuild (admin only) |
 | `/retep` | Show bot status: read/chat channels, message count, and today's schedule |
-| `/leaderboard channel <channel>` | Set the channel for the live top 10 message score leaderboard (Manage Server only) |
-| `/leaderboard show` | Privately show the current top 10 message scores |
 
 ### 🔄 Sync & Data
 - **Startup sync** — fetches latest 1,000 messages per read channel on boot
@@ -60,7 +58,6 @@ retep-bot/
 ├── cogs/
 │   ├── admin.py            # /readlist, /chatlist, /retep, /sync commands
 │   ├── chat.py             # @mention replies, /ask, /teams
-│   ├── leaderboard.py      # /leaderboard and the live top 10 score embed
 │   ├── random_talk.py      # Scheduled messages, emoji reactions, smart GIF posting
 │   └── sync.py             # Message/reaction history ingestion & GIF index refresh
 ├── core/
@@ -68,8 +65,7 @@ retep-bot/
 │   ├── database.py         # SQLite storage (messages, channels, boosts, emoji)
 │   ├── gifs.py             # Context-aware semantic GIF retriever (all-MiniLM-L6-v2)
 │   ├── markov.py           # Markov chain engine with recency weighting
-│   ├── scheduler.py        # Bell-curve daily message scheduler
-│   └── score.py            # Fast float32 message scoring (DialoGPT + MiniLM similarity)
+│   └── scheduler.py        # Bell-curve daily message scheduler
 ├── .env.example            # Environment variable template
 ├── requirements.txt        # Python dependencies
 ├── setup_server.sh         # Oracle Cloud / Linux deployment script

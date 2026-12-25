@@ -159,7 +159,7 @@ class RetepControlApp:
 
         tk.Label(
             title_frame,
-            text="Markov Chain + Smart GIFs + Leaderboard  •  Lightweight CPU-only (0% GPU)",
+            text="Markov Chain + Smart GIFs  •  Lightweight CPU-only (0% GPU)",
             font=("Segoe UI", 9),
             fg=FG_MUTED,
             bg=BG_MAIN,

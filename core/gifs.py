@@ -7,8 +7,8 @@ Indexes every Tenor / Giphy / .gif URL from the guild's chat history along with:
   2. Any accompanying caption + the 1-2 messages posted right before it in chat
      (within 3 minutes), capturing the exact vibe that prompted the GIF.
 
-Reuses the all-MiniLM-L6-v2 embedder (sharing with core/score.py when loaded)
-and caches float16 vectors in rag_index/gifs_<guild_id>.npz for <5ms retrieval.
+Uses all-MiniLM-L6-v2 on CPU and caches float16 vectors in
+rag_index/gifs_<guild_id>.npz for <5ms retrieval.
 """
 
 import asyncio
@@ -36,18 +36,11 @@ _embedder_lock = threading.Lock()
 
 
 def _get_embedder():
-    """Reuse MiniLM from core.score if already loaded, otherwise load once on CPU."""
+    """Load the MiniLM embedding model once on CPU (offline cache first)."""
     global _embedder
     with _embedder_lock:
         if _embedder is not None:
             return _embedder
-        try:
-            from core import score as score_mod
-            if getattr(score_mod, "_scorer", None) is not None:
-                _embedder = score_mod._scorer.get_model()
-                return _embedder
-        except Exception:
-            pass
         from sentence_transformers import SentenceTransformer
         try:
             _embedder = SentenceTransformer(_MODEL_NAME, device="cpu", local_files_only=True)

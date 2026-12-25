@@ -1,7 +1,6 @@
 from __future__ import annotations
 """Chat cog — handles @mentions, /ask, and /teams commands."""
 
-import asyncio
 import logging
 import random
 import discord
@@ -9,7 +8,6 @@ from discord.ext import commands
 from discord import app_commands
 from core import database
 from core.markov import get_chain
-from core.score import score
 
 logger = logging.getLogger(__name__)
 
@@ -77,17 +75,7 @@ class ChatCog(commands.Cog):
             logger.warning("Empty Markov response for mention in #%s", message.channel.name)
             return
 
-        # A bare @mention asks nothing, so there's no question to score
-        messageScore = await self._safe_score(clean_content, response) if clean_content else None
-        # Just reply directly — the original message is already visible
-        if messageScore is None:
-            await message.reply(response, mention_author=False)
-        else:
-            await message.reply(response + f"\n\nmessage score: {messageScore}", mention_author=False)
-            await self._record_score(
-                message.guild.id, message.channel.id, message.author,
-                clean_content, response, messageScore,
-            )
+        await message.reply(response[:2000], mention_author=False)
 
     @app_commands.command(name="ask", description="Ask Retep a question")
     @app_commands.describe(question="What do you want to ask Retep?")
@@ -109,16 +97,11 @@ class ChatCog(commands.Cog):
 
         # Generate response using Markov chain
         chain = await get_chain(interaction.guild_id)
-        messageScore = None
         if chain.is_built:
-            raw_response = strip_trailing_period(chain.generate_multi_sentence(
+            response = strip_trailing_period(chain.generate_multi_sentence(
                 max_sentences=3,
                 seed_text=question,
             ))  # #2
-            messageScore = await self._safe_score(question, raw_response)
-            response = raw_response
-            if messageScore is not None:
-                response += f"\n\nmessage score: {messageScore}"
         else:
             response = "need to /sync first so i have something to work with"
         # Show the question and response together, shortening long questions
@@ -127,41 +110,6 @@ class ChatCog(commands.Cog):
         await interaction.followup.send(
             f"**{interaction.user.display_name} asked:** {shown_question}\n\n{response}"[:2000]
         )
-        if messageScore is not None:
-            await self._record_score(
-                interaction.guild_id, interaction.channel_id, interaction.user,
-                question, raw_response, messageScore,
-            )
-
-    async def _safe_score(self, question: str, response: str) -> float | None:
-        """Score in a worker thread so the models don't block the event loop.
-        Returns None if scoring fails, so Retep still replies without a score."""
-        try:
-            return await asyncio.to_thread(score, question, response)
-        except Exception:
-            logger.exception("Failed to score response")
-            return None
-
-    async def _record_score(
-        self,
-        guild_id: int,
-        channel_id: int,
-        user: discord.abc.User,
-        question: str,
-        response: str,
-        message_score: float,
-    ) -> None:
-        """Save a query's score and update the leaderboard. Never raises."""
-        try:
-            await database.record_score(
-                guild_id, channel_id, user.id, user.display_name,
-                question, response, message_score,
-            )
-            leaderboard = self.bot.get_cog("LeaderboardCog")
-            if leaderboard:
-                await leaderboard.on_new_score(guild_id, user.id, message_score)
-        except Exception:
-            logger.exception("Failed to record score for %s", user)
 
     # ── /teams — League of Legends custom game team maker ────────────────
 
