@@ -7,7 +7,7 @@ Indexes every Tenor / Giphy / .gif URL from the guild's chat history along with:
   2. Any accompanying caption + the 1-2 messages posted right before it in chat
      (within 3 minutes), capturing the exact vibe that prompted the GIF.
 
-Reuses the all-MiniLM-L6-v2 embedder already loaded by core/rag.py (0 extra model RAM)
+Reuses the all-MiniLM-L6-v2 embedder (sharing with core/score.py when loaded)
 and caches float16 vectors in rag_index/gifs_<guild_id>.npz for <5ms retrieval.
 """
 
@@ -27,9 +27,33 @@ from urllib.parse import urlparse
 import numpy as np
 
 from core.config import Config
-from core import rag
 
 logger = logging.getLogger(__name__)
+
+_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+_embedder = None
+_embedder_lock = threading.Lock()
+
+
+def _get_embedder():
+    """Reuse MiniLM from core.score if already loaded, otherwise load once on CPU."""
+    global _embedder
+    with _embedder_lock:
+        if _embedder is not None:
+            return _embedder
+        try:
+            from core import score as score_mod
+            if getattr(score_mod, "_scorer", None) is not None:
+                _embedder = score_mod._scorer.get_model()
+                return _embedder
+        except Exception:
+            pass
+        from sentence_transformers import SentenceTransformer
+        try:
+            _embedder = SentenceTransformer(_MODEL_NAME, device="cpu", local_files_only=True)
+        except Exception:
+            _embedder = SentenceTransformer(_MODEL_NAME, device="cpu")
+        return _embedder
 
 _RE_GIF_URL = re.compile(
     r"https?://\S*(?:tenor\.com|giphy\.com|\.gif)\S*",
@@ -108,7 +132,7 @@ def _parse_ts(ts: str) -> float:
 
 
 def _index_paths(guild_id: int, index_dir: Path | None = None) -> tuple[Path, Path]:
-    base = index_dir or Path(Config.RAG_INDEX_DIR)
+    base = index_dir or Path(Config.GIF_INDEX_DIR)
     return base / f"gifs_{guild_id}.npz", base / f"gifs_{guild_id}.json"
 
 
@@ -189,7 +213,7 @@ def _build_index_sync(
     if not items:
         return 0
 
-    embedder = rag._get_embedder()
+    embedder = _get_embedder()
     texts = [it["desc"] for it in items]
     vecs = embedder.encode(
         texts,
@@ -262,7 +286,7 @@ def _pick_relevant_gif_sync(
         return None
     vecs, items = loaded
 
-    embedder = rag._get_embedder()
+    embedder = _get_embedder()
     q_vec = embedder.encode([cleaned_q], normalize_embeddings=True, show_progress_bar=False)[0].astype(np.float32)
     scores = vecs.astype(np.float32) @ q_vec
 

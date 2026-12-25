@@ -21,15 +21,27 @@ MAX_REPLY_TOKENS = 256
 
 class MessageScore:
     def __init__(self):
-        self.model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device="cpu")
-        self.dialog_tokenizer = AutoTokenizer.from_pretrained("microsoft/DialoGPT-small")
-        # Use float32 on CPU: CPUs without AVX-512 BF16 (like Ryzen 5000 / ARM) emulate
-        # bfloat16 in software (~10s/call), whereas float32 runs natively in ~0.3s.
-        self.dialog_model = AutoModelForCausalLM.from_pretrained(
-            "microsoft/DialoGPT-small",
-            dtype=torch.float32,
-            use_kernels=False,
-        )
+        try:
+            self.model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device="cpu", local_files_only=True)
+        except Exception:
+            self.model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device="cpu")
+        try:
+            self.dialog_tokenizer = AutoTokenizer.from_pretrained("microsoft/DialoGPT-small", local_files_only=True)
+            self.dialog_model = AutoModelForCausalLM.from_pretrained(
+                "microsoft/DialoGPT-small",
+                dtype=torch.float32,
+                use_kernels=False,
+                local_files_only=True,
+            )
+        except Exception:
+            self.dialog_tokenizer = AutoTokenizer.from_pretrained("microsoft/DialoGPT-small")
+            # Use float32 on CPU: CPUs without AVX-512 BF16 (like Ryzen 5000 / ARM) emulate
+            # bfloat16 in software (~10s/call), whereas float32 runs natively in ~0.3s.
+            self.dialog_model = AutoModelForCausalLM.from_pretrained(
+                "microsoft/DialoGPT-small",
+                dtype=torch.float32,
+                use_kernels=False,
+            )
         self.dialog_model.eval()
 
     def get_model(self):

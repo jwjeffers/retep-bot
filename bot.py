@@ -10,7 +10,7 @@ import sys
 import discord
 from discord.ext import commands
 from core.config import Config
-from core import database, gifs, rag
+from core import database, gifs
 
 # ── Logging Setup ────────────────────────────────────────────────────────────
 
@@ -36,7 +36,6 @@ intents = discord.Intents.default()
 intents.message_content = True  # Required for reading message content
 intents.messages = True
 intents.guilds = True
-intents.voice_states = True  # Required for VC TTS auto-join/leave
 
 bot = commands.Bot(
     command_prefix="!",  # Not really used (we use slash commands), but required
@@ -50,7 +49,7 @@ COGS = [
     "cogs.random_talk",
     "cogs.sync",
     "cogs.admin",
-    "cogs.voice",
+    "cogs.leaderboard",
 ]
 
 
@@ -70,11 +69,8 @@ async def on_ready():
     except Exception as e:
         logger.error("Failed to sync slash commands: %s", e)
 
-    # Pre-warm RAG embedder & vector indices (+ semantic GIF index) in the background
-    guild_ids = [g.id for g in bot.guilds]
-    if Config.RAG_ENABLED:
-        asyncio.create_task(rag.warmup(guild_ids))
-    asyncio.create_task(gifs.warmup(guild_ids))
+    # Pre-warm semantic GIF index in the background
+    asyncio.create_task(gifs.warmup([g.id for g in bot.guilds]))
 
 
 async def main():

@@ -6,8 +6,7 @@ import random
 from datetime import datetime, timedelta, timezone
 import discord
 from discord.ext import commands, tasks
-from core import database, gifs, llm, rag
-from core.config import Config
+from core import database, gifs
 from core.markov import get_chain
 from core.scheduler import DailySchedule
 
@@ -110,29 +109,12 @@ class RandomTalkCog(commands.Cog):
             if datetime.now().month == 6 and random.random() < 0.20:
                 message_text = random.choice(PRIDE_MONTH_MESSAGES)
             else:
-                message_text = ""
-                if Config.LLM_ENABLED:
-                    try:
-                        recent = [m async for m in channel.history(limit=8)]
-                        recent.reverse()
-                        chat_messages = llm.format_discord_messages(
-                            recent,
-                            bot_user_id=self.bot.user.id if self.bot.user else None,
-                        )
-                        if chat_messages:
-                            query_text = chat_messages[-1]["content"][-300:]
-                            lore = await rag.retrieve_lore(channel.guild.id, query_text) if Config.RAG_ENABLED else []
-                            llm_reply = await llm.generate_reply(chat_messages, lore_snippets=lore)
-                            if llm_reply:
-                                message_text = llm_reply
-                    except Exception as e:
-                        logger.warning("Scheduled LLM generation failed (%s) — falling back to Markov", e)
-
-                if not message_text:
-                    chain = await get_chain(channel.guild.id)
-                    if chain.is_built:
-                        message_text = chain.generate(max_words=self._sample_max_words())
-                        message_text = strip_trailing_period(message_text)  # #2
+                chain = await get_chain(channel.guild.id)
+                if chain.is_built:
+                    message_text = chain.generate(max_words=self._sample_max_words())
+                    message_text = strip_trailing_period(message_text)  # #2
+                else:
+                    message_text = ""
 
             if message_text:
                 # #9: Sometimes reply to the last message instead of standalone
@@ -173,7 +155,6 @@ class RandomTalkCog(commands.Cog):
         # Only posts when a GIF actually matches what's being talked about (min_score=0.40),
         # so effective frequency stays low (~0.5-1%) without ever dropping random unrelated GIFs!
         if random.random() < 0.025 and message.content and len(message.content.strip()) >= 4:
-            # Grab the last 2 messages in channel for richer matching context
             ctx_lines = []
             try:
                 recent = [m async for m in message.channel.history(limit=3)]

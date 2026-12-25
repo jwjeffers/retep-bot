@@ -7,9 +7,9 @@ import random
 import discord
 from discord.ext import commands
 from discord import app_commands
-from core import database, llm, rag
-from core.config import Config
+from core import database
 from core.markov import get_chain
+from core.score import score
 
 logger = logging.getLogger(__name__)
 
@@ -63,35 +63,31 @@ class ChatCog(commands.Cog):
             .strip()
         )
 
-        # Try QLoRA LLM via Ollama first (with typing indicator); fall back to Markov if disabled/offline
-        response = ""
-        if Config.LLM_ENABLED:
-            async with message.channel.typing():
-                llm_reply = await self._generate_llm_reply(
-                    channel=message.channel,
-                    guild_id=message.guild.id,
-                    prompt_query=clean_content,
-                )
-                if llm_reply:
-                    response = llm_reply
-
+        # Generate response using Markov chain
+        chain = await get_chain(message.guild.id)
+        if chain.is_built:
+            response = chain.generate_multi_sentence(
+                max_sentences=3,
+                seed_text=clean_content if clean_content else None,
+            )
+            response = strip_trailing_period(response)  # #2
+        else:
+            response = ""
         if not response:
-            # Generate response using Markov chain fallback
-            chain = await get_chain(message.guild.id)
-            if chain.is_built:
-                response = chain.generate_multi_sentence(
-                    max_sentences=3,
-                    seed_text=clean_content if clean_content else None,
-                )
-                response = strip_trailing_period(response)  # #2
-            else:
-                response = ""
-        if not response:
-            logger.warning("Empty response for mention in #%s", message.channel.name)
+            logger.warning("Empty Markov response for mention in #%s", message.channel.name)
             return
 
-        await message.reply(response[:2000], mention_author=False)
-        self._maybe_speak_in_vc(message.author, response)
+        # A bare @mention asks nothing, so there's no question to score
+        messageScore = await self._safe_score(clean_content, response) if clean_content else None
+        # Just reply directly — the original message is already visible
+        if messageScore is None:
+            await message.reply(response, mention_author=False)
+        else:
+            await message.reply(response + f"\n\nmessage score: {messageScore}", mention_author=False)
+            await self._record_score(
+                message.guild.id, message.channel.id, message.author,
+                clean_content, response, messageScore,
+            )
 
     @app_commands.command(name="ask", description="Ask Retep a question")
     @app_commands.describe(question="What do you want to ask Retep?")
@@ -111,84 +107,61 @@ class ChatCog(commands.Cog):
         # Defer right away to avoid the 3-second interaction timeout
         await interaction.response.defer()
 
-        # Try QLoRA LLM via Ollama first; fall back to Markov chain if disabled/offline
-        raw_response = ""
-        if Config.LLM_ENABLED:
-            llm_reply = await self._generate_llm_reply(
-                channel=interaction.channel,
-                guild_id=interaction.guild_id,
-                prompt_query=question,
-                extra_user_line=f"{interaction.user.display_name}: {question}",
-            )
-            if llm_reply:
-                raw_response = llm_reply
-
-        if not raw_response:
-            chain = await get_chain(interaction.guild_id)
-            if chain.is_built:
-                raw_response = strip_trailing_period(chain.generate_multi_sentence(
-                    max_sentences=3,
-                    seed_text=question,
-                ))  # #2
-
-        shown_question = question if len(question) <= 500 else question[:500] + "…"
-        if raw_response:
-            base_msg = f"**{interaction.user.display_name} asked:** {shown_question}\n\n{raw_response}"[:2000]
-            await interaction.followup.send(base_msg)
-            self._maybe_speak_in_vc(interaction.user, raw_response)
+        # Generate response using Markov chain
+        chain = await get_chain(interaction.guild_id)
+        messageScore = None
+        if chain.is_built:
+            raw_response = strip_trailing_period(chain.generate_multi_sentence(
+                max_sentences=3,
+                seed_text=question,
+            ))  # #2
+            messageScore = await self._safe_score(question, raw_response)
+            response = raw_response
+            if messageScore is not None:
+                response += f"\n\nmessage score: {messageScore}"
         else:
-            await interaction.followup.send(
-                f"**{interaction.user.display_name} asked:** {shown_question}\n\nneed to /sync first so i have something to work with"[:2000]
+            response = "need to /sync first so i have something to work with"
+        # Show the question and response together, shortening long questions
+        # so the message stays under Discord's 2000 character limit
+        shown_question = question if len(question) <= 500 else question[:500] + "…"
+        await interaction.followup.send(
+            f"**{interaction.user.display_name} asked:** {shown_question}\n\n{response}"[:2000]
+        )
+        if messageScore is not None:
+            await self._record_score(
+                interaction.guild_id, interaction.channel_id, interaction.user,
+                question, raw_response, messageScore,
             )
 
-    def _maybe_speak_in_vc(self, user: discord.abc.User, text: str) -> None:
-        """If the caller is in a voice channel and VoiceCog is loaded, speak Retep's reply."""
-        voice_state = getattr(user, "voice", None)
-        voice_channel = getattr(voice_state, "channel", None)
-        if not isinstance(voice_channel, discord.VoiceChannel):
-            return
-        voice_cog = self.bot.get_cog("VoiceCog")
-        if voice_cog is not None:
-            voice_cog.enqueue_reply(voice_channel, text)
-
-    async def _generate_llm_reply(
-        self,
-        channel: discord.abc.Messageable | None,
-        guild_id: int,
-        prompt_query: str,
-        extra_user_line: str | None = None,
-    ) -> str | None:
-        """Build recent channel context + optional lore RAG in parallel and query the LLM."""
-        async def _fetch_history() -> list:
-            if channel is None or not hasattr(channel, "history"):
-                return []
-            try:
-                limit = max(1, Config.LLM_CONTEXT_MESSAGES)
-                if extra_user_line:
-                    limit = max(1, limit - 2)
-                msgs = [m async for m in channel.history(limit=limit)]
-                msgs.reverse()
-                return msgs
-            except Exception as e:
-                logger.warning("Could not fetch channel history for LLM context: %s", e)
-                return []
-
-        async def _fetch_lore() -> list[str]:
-            if not Config.RAG_ENABLED or not prompt_query:
-                return []
-            return await rag.retrieve_lore(guild_id, prompt_query)
-
-        recent_messages, lore_snippets = await asyncio.gather(_fetch_history(), _fetch_lore())
-
-        chat_messages = llm.format_discord_messages(
-            recent_messages,
-            bot_user_id=self.bot.user.id if self.bot.user else None,
-            extra_user_line=extra_user_line,
-        )
-        if not chat_messages:
+    async def _safe_score(self, question: str, response: str) -> float | None:
+        """Score in a worker thread so the models don't block the event loop.
+        Returns None if scoring fails, so Retep still replies without a score."""
+        try:
+            return await asyncio.to_thread(score, question, response)
+        except Exception:
+            logger.exception("Failed to score response")
             return None
 
-        return await llm.generate_reply(chat_messages, lore_snippets=lore_snippets)
+    async def _record_score(
+        self,
+        guild_id: int,
+        channel_id: int,
+        user: discord.abc.User,
+        question: str,
+        response: str,
+        message_score: float,
+    ) -> None:
+        """Save a query's score and update the leaderboard. Never raises."""
+        try:
+            await database.record_score(
+                guild_id, channel_id, user.id, user.display_name,
+                question, response, message_score,
+            )
+            leaderboard = self.bot.get_cog("LeaderboardCog")
+            if leaderboard:
+                await leaderboard.on_new_score(guild_id, user.id, message_score)
+        except Exception:
+            logger.exception("Failed to record score for %s", user)
 
     # ── /teams — League of Legends custom game team maker ────────────────
 

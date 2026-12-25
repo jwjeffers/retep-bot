@@ -6,7 +6,7 @@ from datetime import time
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
-from core import database, gifs, rag
+from core import database, gifs
 from core.config import Config
 
 logger = logging.getLogger(__name__)
@@ -96,20 +96,17 @@ class SyncCog(commands.Cog):
                     except Exception as e:
                         logger.error("Midnight sync error for #%s: %s", channel.name, e)
 
-            # Rebuild Markov chain with new data
+            # Rebuild Markov chain and semantic GIF index with new data
             from core.markov import get_chain
             chain = await get_chain(guild.id, force_rebuild=True)
-
-            # Incrementally update RAG lore index & semantic GIF index
-            rag_added = await rag.update_index(guild.id) if Config.RAG_ENABLED else 0
             gif_count = await gifs.rebuild_index(guild.id)
 
             total_stored = await database.get_message_count(guild.id)
             logger.info(
                 "Midnight sync complete for %s: %d new messages, %d total, "
-                "Markov: %d messages / %d states, RAG: +%d lore chunks, GIFs: %d indexed",
+                "Markov: %d messages / %d states, GIFs: %d indexed",
                 guild.name, total, total_stored,
-                chain.message_count, len(chain.chain), rag_added, gif_count,
+                chain.message_count, len(chain.chain), gif_count,
             )
 
             self._syncing = False
@@ -199,18 +196,12 @@ class SyncCog(commands.Cog):
         from core.markov import get_chain
         chain = await get_chain(interaction.guild_id, force_rebuild=True)
 
-        # Incrementally update RAG lore index if enabled
-        rag_note = ""
-        if Config.RAG_ENABLED:
-            rag_added = await rag.update_index(interaction.guild_id)
-            rag_note = f"\nLore RAG index updated: +{rag_added:,} new conversation chunks"
-
         total_stored = await database.get_message_count(interaction.guild_id)
         await interaction.followup.send(
             f"Sync complete! Added {total_messages:,} messages. "
             f"Total in database: {total_stored:,}\n"
             f"Markov chain rebuilt: {chain.message_count:,} messages learned, "
-            f"{len(chain.chain):,} unique word patterns{rag_note}"
+            f"{len(chain.chain):,} unique word patterns"
         )
 
     async def _sync_channel(
